@@ -1,0 +1,16 @@
+{
+  "factory_id": "f1",
+  "line_id": "l1",
+  "machine_id": "M-001",
+  "status": 1,
+  "state_desc": "RUNNING",
+  "total_count": 14520,
+  "good_count": 14380,
+  "reject_count": 140,
+  "cycle_time_ms": 4200,
+  "power_kw": 18.4,
+  "current_a": 34.2,
+  "voltage_v": 385.0,
+  "pf": 0.88,
+  "temp_c": 62.5
+}

@@ -1,0 +1,10 @@
+{
+  "name": "smart-factor-nodered-edge",
+  "description": "MINJ Stack Read-Only Industrial Edge Gateway (Siemens S7 & Modbus)",
+  "version": "0.8.0",
+  "private": true,
+  "dependencies": {
+    "node-red-contrib-s7": "^3.1.0",
+    "node-red-contrib-modbus": "^5.43.0"
+  }
+}

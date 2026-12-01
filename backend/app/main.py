@@ -1,0 +1,980 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import threading
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from app.commercial import CommercialStore, calculate_factory_roi
+from app.enterprise import EnterpriseEngine
+from app.protocols import (
+    ReadOnlyProtocolViolationError,
+    decode_modbus_holding_registers,
+    decode_s7_db_payload,
+)
+from app.rbac import AuditTrail, Principal, ROLE_PERMISSIONS, require_permission
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # pragma: no cover
+    psycopg = None
+    dict_row = None
+
+try:
+    import paho.mqtt.client as mqtt
+except ImportError:  # pragma: no cover
+    mqtt = None
+
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://smartfactor:change-me-lab@postgres:5432/smartfactor")
+MQTT_BROKER = os.getenv("MQTT_BROKER", "mosquitto")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "8883"))
+MQTT_USERNAME = os.getenv("MQTT_USERNAME", "")
+MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
+MQTT_TLS = os.getenv("MQTT_TLS", "true").lower() == "true"
+MQTT_CA_FILE = os.getenv("MQTT_CA_FILE", "/run/mqtt-certs/ca.crt")
+VM_URL = os.getenv("VM_URL", "http://victoriametrics:8428")
+BUFFER_DB_PATH = os.getenv("BUFFER_DB_PATH", "/var/lib/smartfactor/spool.db")
+FLUSH_INTERVAL_SEC = float(os.getenv("FLUSH_INTERVAL_SEC", "5"))
+IDEAL_CYCLE_TIME_MS = float(os.getenv("IDEAL_CYCLE_TIME_MS", "4000.0"))
+PLC_STALE_TIMEOUT_SEC = float(os.getenv("PLC_STALE_TIMEOUT_SEC", "15.0"))
+
+app = FastAPI(title="Smart Factor MINJ Enterprise Suite API", version="2.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000,https://localhost:3443").split(","),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT"],
+    allow_headers=["*"],
+)
+
+
+class Telemetry(BaseModel):
+    ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    factory_id: str = "f1"
+    line_id: str = "l1"
+    machine_id: str = Field(min_length=1, max_length=80)
+    status: int = Field(default=1, ge=-1, le=1)
+    state_desc: str = "RUNNING"
+    total_count: int = Field(default=0, ge=0)
+    good_count: int = Field(default=0, ge=0)
+    reject_count: int = Field(default=0, ge=0)
+    cycle_time_ms: float = Field(default=0, ge=0)
+    power_kw: float = Field(default=0, ge=0)
+    current_a: float = Field(default=0, ge=0)
+    voltage_v: float = Field(default=0, ge=0)
+    pf: float = Field(default=0, ge=0, le=1)
+    temp_c: float = 0
+
+
+def compute_oee_metrics(
+    samples: list[Telemetry],
+    ideal_cycle_time_ms: float | None = None,
+) -> dict[str, Any]:
+    """Reconcile Availability, Performance, Quality, and OEE across telemetry samples."""
+    target_cycle_ms = ideal_cycle_time_ms if ideal_cycle_time_ms is not None else runtime_settings["ideal_cycle_time_ms"]
+    if not samples:
+        return {
+            "availability_pct": 0.0,
+            "performance_pct": 0.0,
+            "quality_pct": 0.0,
+            "oee_pct": 0.0,
+            "ideal_cycle_time_ms": target_cycle_ms,
+        }
+
+    running_items = [s for s in samples if s.state_desc.upper() == "RUNNING"]
+    availability = len(running_items) / len(samples)
+
+    by_machine: dict[str, list[Telemetry]] = defaultdict(list)
+    for item in samples:
+        by_machine[item.machine_id].append(item)
+
+    perf_ratios: list[float] = []
+    for m_items in by_machine.values():
+        ordered = sorted(m_items, key=lambda x: x.ts)
+        if len(ordered) >= 2:
+            first, last = ordered[0], ordered[-1]
+            elapsed_ms = max((last.ts - first.ts).total_seconds() * 1000.0, 0.0)
+            m_avail = sum(1 for x in ordered if x.state_desc.upper() == "RUNNING") / len(ordered)
+            run_time_ms = elapsed_ms * m_avail
+            delta_count = max(last.total_count - first.total_count, 0)
+            if run_time_ms > 0 and delta_count > 0:
+                ratio = (target_cycle_ms * delta_count) / run_time_ms
+                perf_ratios.append(min(max(ratio, 0.0), 1.0))
+                continue
+        latest_m = ordered[-1]
+        if latest_m.state_desc.upper() == "RUNNING" and latest_m.cycle_time_ms > 0:
+            ratio = target_cycle_ms / latest_m.cycle_time_ms
+            perf_ratios.append(min(max(ratio, 0.0), 1.0))
+
+    performance = (sum(perf_ratios) / len(perf_ratios)) if perf_ratios else 0.0
+
+    latest_per_machine = [sorted(v, key=lambda x: x.ts)[-1] for v in by_machine.values()]
+    good = sum(item.good_count for item in latest_per_machine)
+    rejects = sum(item.reject_count for item in latest_per_machine)
+    quality = (good / (good + rejects)) if (good + rejects) > 0 else 0.0
+
+    oee = availability * performance * quality
+    return {
+        "availability_pct": round(availability * 100.0, 1),
+        "performance_pct": round(performance * 100.0, 1),
+        "quality_pct": round(quality * 100.0, 1),
+        "oee_pct": round(oee * 100.0, 1),
+        "ideal_cycle_time_ms": target_cycle_ms,
+    }
+
+
+def apply_stale_watchdog(now: datetime | None = None, timeout_sec: float | None = None) -> list[str]:
+    """Mark machines whose latest telemetry is older than timeout_sec as DISCONNECTED (-1)."""
+    ref_now = now or datetime.now(timezone.utc)
+    max_age = timeout_sec if timeout_sec is not None else runtime_settings["plc_stale_timeout_sec"]
+    marked: list[str] = []
+    for machine_id, item in list(latest.items()):
+        if item.state_desc.upper() == "DISCONNECTED" or item.status == -1:
+            continue
+        age_sec = (ref_now - item.ts).total_seconds()
+        if age_sec > max_age:
+            latest[machine_id] = item.model_copy(
+                update={
+                    "status": -1,
+                    "state_desc": "DISCONNECTED",
+                    "power_kw": 0.0,
+                    "current_a": 0.0,
+                    "cycle_time_ms": 0.0,
+                }
+            )
+            marked.append(machine_id)
+    return marked
+
+
+def handle_gateway_lwt(payload: dict[str, Any]) -> list[str]:
+    """Handle MQTT Last Will & Testament (LWT) disconnect notification from an Edge Gateway."""
+    target_factory = payload.get("factory_id")
+    target_line = payload.get("line_id")
+    target_machine = payload.get("machine_id")
+    affected: list[str] = []
+    for machine_id, item in list(latest.items()):
+        if target_machine and target_machine not in {"ALL", "*", machine_id}:
+            continue
+        if target_factory and item.factory_id != target_factory:
+            continue
+        if target_line and item.line_id != target_line:
+            continue
+        latest[machine_id] = item.model_copy(
+            update={
+                "status": -1,
+                "state_desc": "DISCONNECTED",
+                "power_kw": 0.0,
+                "current_a": 0.0,
+                "cycle_time_ms": 0.0,
+            }
+        )
+        affected.append(machine_id)
+    return affected
+
+
+class ConnectionHub:
+    def __init__(self) -> None:
+        self.clients: set[WebSocket] = set()
+
+    async def connect(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        self.clients.add(websocket)
+
+    def disconnect(self, websocket: WebSocket) -> None:
+        self.clients.discard(websocket)
+
+    async def broadcast(self, event: dict[str, Any]) -> None:
+        dead: list[WebSocket] = []
+        for client in self.clients:
+            try:
+                await client.send_json(event)
+            except Exception:
+                dead.append(client)
+        for client in dead:
+            self.disconnect(client)
+
+
+class SpoolBuffer:
+    """Durable SQLite store-and-forward queue for zero-data-loss retries."""
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._ready = False
+
+    def init(self) -> None:
+        try:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+            with self._lock, sqlite3.connect(self.db_path) as conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS retry_spool (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        target TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                """)
+                conn.commit()
+            self._ready = True
+        except Exception:
+            self._ready = False
+
+    def enqueue(self, target: str, item: Telemetry) -> None:
+        if not self._ready:
+            self.init()
+        if not self._ready:
+            return
+        try:
+            payload = json.dumps(item.model_dump(mode="json"))
+            now = datetime.now(timezone.utc).isoformat()
+            with self._lock, sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    "INSERT INTO retry_spool (target, payload, created_at) VALUES (?, ?, ?)",
+                    (target, payload, now),
+                )
+                conn.commit()
+        except Exception:
+            return
+
+    def count(self) -> dict[str, int]:
+        if not self._ready:
+            return {"postgres": 0, "victoriametrics": 0, "total": 0}
+        try:
+            with self._lock, sqlite3.connect(self.db_path) as conn:
+                rows = conn.execute(
+                    "SELECT target, COUNT(*) FROM retry_spool GROUP BY target"
+                ).fetchall()
+            by_target = {target: int(cnt) for target, cnt in rows}
+            pg = by_target.get("postgres", 0)
+            vm = by_target.get("victoriametrics", 0)
+            return {"postgres": pg, "victoriametrics": vm, "total": pg + vm}
+        except Exception:
+            return {"postgres": 0, "victoriametrics": 0, "total": 0}
+
+    def fetch_batch(self, limit: int = 100) -> list[tuple[int, str, str]]:
+        if not self._ready:
+            return []
+        try:
+            with self._lock, sqlite3.connect(self.db_path) as conn:
+                return conn.execute(
+                    "SELECT id, target, payload FROM retry_spool ORDER BY id ASC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        except Exception:
+            return []
+
+    def delete_ids(self, ids: list[int]) -> None:
+        if not ids or not self._ready:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        try:
+            with self._lock, sqlite3.connect(self.db_path) as conn:
+                conn.execute(f"DELETE FROM retry_spool WHERE id IN ({placeholders})", ids)
+                conn.commit()
+        except Exception:
+            return
+
+
+hub = ConnectionHub()
+spool = SpoolBuffer(BUFFER_DB_PATH)
+audit = AuditTrail(DATABASE_URL)
+commercial = CommercialStore()
+enterprise = EnterpriseEngine(DATABASE_URL)
+runtime_settings: dict[str, float] = {
+    "ideal_cycle_time_ms": IDEAL_CYCLE_TIME_MS,
+    "plc_stale_timeout_sec": PLC_STALE_TIMEOUT_SEC,
+}
+latest: dict[str, Telemetry] = {}
+counts: defaultdict[str, int] = defaultdict(int)
+mqtt_client = None
+mqtt_state = "disabled"
+event_loop: asyncio.AbstractEventLoop | None = None
+flush_task: asyncio.Task | None = None
+
+
+def db_write_raw(item: Telemetry) -> bool:
+    if psycopg is None:
+        return False
+    try:
+        with psycopg.connect(DATABASE_URL, connect_timeout=2) as conn:
+            conn.execute("""
+                INSERT INTO telemetry
+                (ts, factory_id, line_id, machine_id, state_desc, status, total_count, good_count,
+                 reject_count, cycle_time_ms, power_kw, current_a, voltage_v, pf, temp_c)
+                VALUES (%(ts)s, %(factory_id)s, %(line_id)s, %(machine_id)s, %(state_desc)s, %(status)s,
+                        %(total_count)s, %(good_count)s, %(reject_count)s, %(cycle_time_ms)s,
+                        %(power_kw)s, %(current_a)s, %(voltage_v)s, %(pf)s, %(temp_c)s)
+            """, item.model_dump())
+            conn.commit()
+        return True
+    except Exception:
+        return False
+
+
+def db_insert(item: Telemetry) -> None:
+    if not db_write_raw(item):
+        spool.enqueue("postgres", item)
+
+
+def vm_write_raw(item: Telemetry) -> bool:
+    labels = f'factory_id="{item.factory_id}",line_id="{item.line_id}",machine_id="{item.machine_id}"'
+    running = 1 if item.state_desc.upper() == "RUNNING" else 0
+    ts_ms = int(item.ts.timestamp() * 1000)
+    body = "\n".join([
+        f"smart_factor_power_kw{{{labels}}} {item.power_kw} {ts_ms}",
+        f"smart_factor_machine_status{{{labels}}} {running} {ts_ms}",
+        f"smart_factor_temperature_c{{{labels}}} {item.temp_c} {ts_ms}",
+        f"smart_factor_total_count{{{labels}}} {item.total_count} {ts_ms}",
+    ]) + "\n"
+    try:
+        request = urllib.request.Request(
+            f"{VM_URL}/api/v1/import/prometheus",
+            data=body.encode(),
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=2):
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def vm_insert(item: Telemetry) -> None:
+    if not vm_write_raw(item):
+        spool.enqueue("victoriametrics", item)
+
+
+def flush_spool_once() -> int:
+    batch = spool.fetch_batch(limit=100)
+    if not batch:
+        return 0
+    delivered: list[int] = []
+    for row_id, target, payload in batch:
+        try:
+            item = Telemetry.model_validate(json.loads(payload))
+        except Exception:
+            delivered.append(row_id)
+            continue
+        ok = db_write_raw(item) if target == "postgres" else vm_write_raw(item)
+        if ok:
+            delivered.append(row_id)
+        else:
+            break
+    spool.delete_ids(delivered)
+    return len(delivered)
+
+
+async def spool_flush_loop() -> None:
+    while True:
+        await asyncio.sleep(FLUSH_INTERVAL_SEC)
+        await asyncio.to_thread(flush_spool_once)
+        stale_machines = apply_stale_watchdog()
+        for m_id in stale_machines:
+            await hub.broadcast({"type": "telemetry", "data": latest[m_id].model_dump(mode="json")})
+
+
+def load_state_from_db() -> None:
+    if psycopg is None or dict_row is None:
+        return
+    try:
+        with psycopg.connect(DATABASE_URL, connect_timeout=3, row_factory=dict_row) as conn:
+            latest_rows = conn.execute("""
+                SELECT DISTINCT ON (machine_id)
+                    ts, factory_id, line_id, machine_id, state_desc, status,
+                    total_count, good_count, reject_count, cycle_time_ms,
+                    power_kw, current_a, voltage_v, pf, temp_c
+                FROM telemetry
+                WHERE machine_id NOT IN ('ALL', 'GATEWAY', '*')
+                ORDER BY machine_id, ts DESC, id DESC
+            """).fetchall()
+            for row in latest_rows:
+                item = Telemetry.model_validate(row)
+                latest[item.machine_id] = item
+                commercial.record_sample(item)
+
+            count_rows = conn.execute("""
+                SELECT machine_id, COUNT(*) AS cnt
+                FROM telemetry
+                GROUP BY machine_id
+            """).fetchall()
+            for row in count_rows:
+                counts[str(row["machine_id"])] = int(row["cnt"])
+    except Exception:
+        return
+
+
+def mqtt_on_connect(client, _userdata, _flags, rc, _properties=None) -> None:
+    global mqtt_state
+    if rc == 0:
+        mqtt_state = "connected"
+        client.subscribe("factory/+/line/+/machine/+/telemetry", qos=1)
+    else:
+        mqtt_state = f"error:{rc}"
+
+
+def mqtt_on_message(_client, _userdata, message) -> None:
+    if event_loop is None:
+        return
+    try:
+        raw = json.loads(message.payload.decode())
+        if raw.get("event") == "GATEWAY_LWT" or raw.get("machine_id") in {"GATEWAY", "ALL", "*"}:
+            affected = handle_gateway_lwt(raw)
+            for m_id in affected:
+                asyncio.run_coroutine_threadsafe(
+                    hub.broadcast({"type": "telemetry", "data": latest[m_id].model_dump(mode="json")}),
+                    event_loop,
+                )
+            return
+        item = Telemetry.model_validate(raw)
+        asyncio.run_coroutine_threadsafe(ingest(item, source="mqtt"), event_loop)
+    except Exception:
+        return
+
+
+def start_mqtt() -> None:
+    global mqtt_client, mqtt_state
+    if mqtt is None:
+        mqtt_state = "library-missing"
+        return
+    try:
+        mqtt_client = mqtt.Client(client_id="sf-backend-ingestion")
+        mqtt_client.on_connect = mqtt_on_connect
+        mqtt_client.on_message = mqtt_on_message
+        if MQTT_USERNAME:
+            mqtt_client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+        if MQTT_TLS:
+            mqtt_client.tls_set(ca_certs=MQTT_CA_FILE)
+            mqtt_client.tls_insecure_set(False)
+        mqtt_client.connect_async(MQTT_BROKER, MQTT_PORT, keepalive=30)
+        mqtt_client.loop_start()
+        mqtt_state = "connecting"
+    except Exception:
+        mqtt_state = "unavailable"
+
+
+def stop_mqtt() -> None:
+    global mqtt_client, mqtt_state
+    if mqtt_client is not None:
+        mqtt_client.loop_stop()
+        mqtt_client.disconnect()
+    mqtt_state = "stopped"
+
+
+@app.on_event("startup")
+async def startup() -> None:
+    global event_loop, flush_task
+    event_loop = asyncio.get_running_loop()
+    await asyncio.to_thread(spool.init)
+    await asyncio.to_thread(load_state_from_db)
+    flush_task = asyncio.create_task(spool_flush_loop())
+    start_mqtt()
+    await asyncio.to_thread(
+        audit.record,
+        actor="system",
+        role="system_admin",
+        action="system:startup",
+        resource="sf-backend",
+        outcome="ALLOWED",
+        detail=f"Started MINJ Commercial API v{app.version} in strict-read-only mode",
+    )
+
+
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    if flush_task is not None:
+        flush_task.cancel()
+    stop_mqtt()
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    db_ok = False
+    if psycopg:
+        try:
+            with psycopg.connect(DATABASE_URL, connect_timeout=1) as conn:
+                conn.execute("SELECT 1")
+            db_ok = True
+        except Exception:
+            pass
+    spool_counts = spool.count()
+    return {
+        "status": "ok",
+        "service": "minj-api",
+        "version": app.version,
+        "database": "up" if db_ok else "degraded",
+        "mqtt": mqtt_state,
+        "mqtt_tls": MQTT_TLS,
+        "machines": len(latest),
+        "spool_pending": spool_counts["total"],
+        "spool": spool_counts,
+        "safety_mode": "strict-read-only",
+        "plc_watchdog_timeout_sec": runtime_settings["plc_stale_timeout_sec"],
+        "rbac_roles": sorted(ROLE_PERMISSIONS.keys()),
+    }
+
+
+@app.post("/api/v1/telemetry", status_code=202)
+async def ingest(item: Telemetry, source: str = "http") -> dict[str, Any]:
+    latest[item.machine_id] = item
+    counts[item.machine_id] += 1
+    commercial.record_sample(item)
+    await asyncio.to_thread(db_insert, item)
+    await asyncio.to_thread(vm_insert, item)
+    await hub.broadcast({"type": "telemetry", "data": item.model_dump(mode="json")})
+    return {"accepted": True, "source": source, "machine_id": item.machine_id, "received_at": datetime.now(timezone.utc)}
+
+
+class ModbusReadFrame(BaseModel):
+    factory_id: str = "f1"
+    line_id: str = "l1"
+    machine_id: str = Field(min_length=1, max_length=80)
+    function_code: int = 3
+    registers: list[int] = Field(min_length=12, max_length=32)
+
+
+class S7ReadFrame(BaseModel):
+    factory_id: str = "f1"
+    line_id: str = "l1"
+    machine_id: str = Field(min_length=1, max_length=80)
+    operation: str = "READ_DB"
+    area: str = "DB"
+    db_number: int = 100
+    fields: dict[str, Any]
+
+
+class OeeTargetUpdate(BaseModel):
+    ideal_cycle_time_ms: float = Field(gt=100.0, le=600000.0)
+    reason: str = Field(default="Standard shift calibration", min_length=3, max_length=200)
+
+
+class DowntimeAnnotation(BaseModel):
+    machine_id: str = Field(min_length=1, max_length=80)
+    reason_code: str = Field(min_length=2, max_length=80)
+    duration_min: float = Field(default=15.0, ge=1.0, le=720.0)
+    note: str = Field(default="", max_length=250)
+
+
+class WorkOrderUpdatePayload(BaseModel):
+    order_code: str = Field(min_length=2, max_length=60)
+    product_name: str = Field(min_length=2, max_length=120)
+    target_qty: int = Field(ge=100, le=1000000)
+    ideal_cycle_ms: float = Field(default=4000.0, ge=500.0, le=600000.0)
+    unit_value_egp: float = Field(default=3.5, ge=0.1, le=10000.0)
+    downtime_hour_cost_egp: float = Field(default=6500.0, ge=100.0, le=500000.0)
+
+
+class RoiCalculationRequest(BaseModel):
+    machines_count: int = Field(default=10, ge=1, le=200)
+    unplanned_downtime_hours_month: float = Field(default=35.0, ge=1.0, le=720.0)
+    downtime_hour_cost_egp: float = Field(default=6500.0, ge=200.0, le=250000.0)
+    idle_power_kw: float = Field(default=30.0, ge=0.0, le=5000.0)
+    idle_hours_month: float = Field(default=40.0, ge=0.0, le=720.0)
+    electricity_tariff_egp: float = Field(default=2.65, ge=0.5, le=20.0)
+    engineers_count: int = Field(default=3, ge=1, le=100)
+    engineer_monthly_salary_egp: float = Field(default=10000.0, ge=3000.0, le=150000.0)
+
+
+@app.post("/api/v1/protocols/modbus/decode", status_code=200)
+async def modbus_decode_endpoint(
+    frame: ModbusReadFrame,
+    ingest_reading: bool = False,
+    principal: Principal = Depends(require_permission("protocol:decode", audit)),
+) -> dict[str, Any]:
+    try:
+        decoded = decode_modbus_holding_registers(
+            frame.registers,
+            machine_id=frame.machine_id,
+            factory_id=frame.factory_id,
+            line_id=frame.line_id,
+            function_code=frame.function_code,
+        )
+    except ReadOnlyProtocolViolationError as exc:
+        await asyncio.to_thread(
+            audit.record,
+            actor=principal.actor,
+            role=principal.role,
+            action="protocol:modbus_write_blocked",
+            resource=f"machine/{frame.machine_id}",
+            outcome="BLOCKED_SAFETY_VIOLATION",
+            detail=str(exc),
+        )
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    item = Telemetry.model_validate(decoded)
+    if ingest_reading:
+        await ingest(item, source="modbus-ro")
+    return {"protocol": "modbus-tcp-ro", "function_code": frame.function_code, "telemetry": item.model_dump(mode="json")}
+
+
+@app.post("/api/v1/protocols/s7/decode", status_code=200)
+async def s7_decode_endpoint(
+    frame: S7ReadFrame,
+    ingest_reading: bool = False,
+    principal: Principal = Depends(require_permission("protocol:decode", audit)),
+) -> dict[str, Any]:
+    try:
+        decoded = decode_s7_db_payload(
+            frame.fields,
+            machine_id=frame.machine_id,
+            factory_id=frame.factory_id,
+            line_id=frame.line_id,
+            operation=frame.operation,
+            area=frame.area,
+        )
+    except ReadOnlyProtocolViolationError as exc:
+        await asyncio.to_thread(
+            audit.record,
+            actor=principal.actor,
+            role=principal.role,
+            action="protocol:s7_write_blocked",
+            resource=f"machine/{frame.machine_id}",
+            outcome="BLOCKED_SAFETY_VIOLATION",
+            detail=str(exc),
+        )
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    item = Telemetry.model_validate(decoded)
+    if ingest_reading:
+        await ingest(item, source="s7-ro")
+    return {"protocol": "siemens-s7-ro", "db_number": frame.db_number, "telemetry": item.model_dump(mode="json")}
+
+
+@app.put("/api/v1/oee/target", status_code=200)
+async def update_oee_target(
+    payload: OeeTargetUpdate,
+    principal: Principal = Depends(require_permission("oee:configure", audit)),
+) -> dict[str, Any]:
+    old_val = runtime_settings["ideal_cycle_time_ms"]
+    runtime_settings["ideal_cycle_time_ms"] = payload.ideal_cycle_time_ms
+    entry = await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="oee:configure",
+        resource="settings/ideal_cycle_time_ms",
+        outcome="ALLOWED",
+        detail=f"Changed ideal_cycle_time_ms from {old_val} to {payload.ideal_cycle_time_ms} ({payload.reason})",
+    )
+    return {"updated": True, "ideal_cycle_time_ms": payload.ideal_cycle_time_ms, "audit": entry}
+
+
+@app.post("/api/v1/downtime/annotate", status_code=201)
+async def annotate_downtime(
+    payload: DowntimeAnnotation,
+    principal: Principal = Depends(require_permission("downtime:annotate", audit)),
+) -> dict[str, Any]:
+    event_entry = commercial.add_downtime_event(
+        machine_id=payload.machine_id,
+        reason_code=payload.reason_code,
+        duration_min=payload.duration_min,
+        note=payload.note,
+        actor=principal.actor,
+    )
+    entry = await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="downtime:annotate",
+        resource=f"machine/{payload.machine_id}",
+        outcome="ALLOWED",
+        detail=f"Reason={payload.reason_code} Duration={payload.duration_min}m Loss={event_entry['cost_loss_egp']} EGP Note={payload.note}",
+    )
+    return {"recorded": True, "downtime_event": event_entry, "audit": entry}
+
+
+@app.put("/api/v1/work-orders/{machine_id}", status_code=200)
+async def update_machine_work_order(
+    machine_id: str,
+    payload: WorkOrderUpdatePayload,
+    principal: Principal = Depends(require_permission("oee:configure", audit)),
+) -> dict[str, Any]:
+    updated = commercial.update_work_order(
+        machine_id,
+        order_code=payload.order_code,
+        product_name=payload.product_name,
+        target_qty=payload.target_qty,
+        ideal_cycle_ms=payload.ideal_cycle_ms,
+        unit_value_egp=payload.unit_value_egp,
+        downtime_hour_cost_egp=payload.downtime_hour_cost_egp,
+    )
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="oee:configure",
+        resource=f"work-orders/{machine_id}",
+        outcome="ALLOWED",
+        detail=f"Updated work order {payload.order_code} ({payload.product_name}) target={payload.target_qty}",
+    )
+    return {"updated": True, "work_order": updated}
+
+
+@app.post("/api/v1/alerts/{alert_id}/ack", status_code=200)
+async def acknowledge_alert(alert_id: str) -> dict[str, Any]:
+    commercial.acknowledged_alerts.add(alert_id)
+    return {"acknowledged": True, "alert_id": alert_id}
+
+
+@app.post("/api/v1/roi/calculate", status_code=200)
+def roi_calculator_endpoint(req: RoiCalculationRequest) -> dict[str, Any]:
+    return calculate_factory_roi(**req.model_dump())
+
+
+@app.get("/api/v1/dashboard/commercial")
+def commercial_dashboard_endpoint() -> dict[str, Any]:
+    apply_stale_watchdog()
+    items = list(latest.values())
+    oee_summary = summary()
+    return commercial.build_commercial_snapshot(items, oee_summary)
+
+
+class CmmsCreatePayload(BaseModel):
+    machine_id: str = Field(min_length=1, max_length=80)
+    maintenance_type: str = Field(default="PREVENTIVE", max_length=40)
+    priority: str = Field(default="HIGH", max_length=30)
+    title_ar: str = Field(min_length=3, max_length=200)
+    assigned_tech: str = Field(default="فريق الصيانة الميداني", max_length=120)
+    estimated_cost_egp: float = Field(default=1200.0, ge=0.0)
+    spare_parts: str = Field(default="", max_length=200)
+
+
+class CmmsStatusUpdatePayload(BaseModel):
+    status: str = Field(min_length=2, max_length=40)
+
+
+class ErpConnectionPayload(BaseModel):
+    conn_id: str | None = None
+    erp_type: str = Field(min_length=2, max_length=60)
+    display_name: str = Field(min_length=2, max_length=120)
+    protocol_type: str = Field(default="REST API / JSON", max_length=80)
+    endpoint_url: str = Field(min_length=4, max_length=250)
+    auth_mode: str = Field(default="OAuth2 / API Key", max_length=80)
+    sync_schedule: str = Field(default="Every 15 Minutes", max_length=80)
+    enabled: bool = True
+    field_mapping: dict[str, str] | None = None
+
+
+class ControlCommandPayload(BaseModel):
+    machine_id: str = Field(min_length=1, max_length=80)
+    command_type: str = Field(min_length=2, max_length=60)
+    target_parameter: str = Field(default="CYCLE_SETPOINT_MS", max_length=80)
+    requested_value: str = Field(min_length=1, max_length=80)
+
+
+class AiQueryPayload(BaseModel):
+    question: str = Field(min_length=2, max_length=400)
+
+
+@app.get("/api/v1/enterprise/suite")
+def enterprise_suite_endpoint() -> dict[str, Any]:
+    apply_stale_watchdog()
+    items = list(latest.values())
+    oee_summary = summary()
+    comm_snap = commercial.build_commercial_snapshot(items, oee_summary)
+    recent_audit = audit.recent(25)
+    return enterprise.build_enterprise_payload(comm_snap, health(), recent_audit)
+
+
+@app.post("/api/v1/cmms/work-orders", status_code=201)
+async def create_cmms_work_order_endpoint(
+    payload: CmmsCreatePayload,
+    principal: Principal = Depends(require_permission("maintenance:log", audit)),
+) -> dict[str, Any]:
+    order = enterprise.create_cmms_order(payload.model_dump())
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="maintenance:log",
+        resource=f"cmms/{order['wo_number']}",
+        outcome="ALLOWED",
+        detail=f"Created CMMS {order['maintenance_type']} order for {order['machine_id']}: {order['title_ar']}",
+    )
+    return {"created": True, "work_order": order}
+
+
+@app.put("/api/v1/cmms/work-orders/{order_id}/status", status_code=200)
+async def update_cmms_work_order_status_endpoint(
+    order_id: int,
+    payload: CmmsStatusUpdatePayload,
+    principal: Principal = Depends(require_permission("maintenance:log", audit)),
+) -> dict[str, Any]:
+    updated = enterprise.update_cmms_status(order_id, payload.status)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="CMMS work order not found")
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="maintenance:log",
+        resource=f"cmms/{updated['wo_number']}",
+        outcome="ALLOWED",
+        detail=f"Updated CMMS status to {updated['status']}",
+    )
+    return {"updated": True, "work_order": updated}
+
+
+@app.post("/api/v1/integrations/erp", status_code=201)
+async def register_erp_connector_endpoint(
+    payload: ErpConnectionPayload,
+    principal: Principal = Depends(require_permission("oee:configure", audit)),
+) -> dict[str, Any]:
+    conn = enterprise.register_or_update_erp(payload.model_dump())
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="erp:configure",
+        resource=f"erp/{conn['conn_id']}",
+        outcome="ALLOWED",
+        detail=f"Configured Universal ERP connector {conn['erp_type']} ({conn['endpoint_url']})",
+    )
+    return {"configured": True, "connector": conn}
+
+
+@app.post("/api/v1/integrations/erp/{conn_id}/sync", status_code=200)
+async def trigger_erp_sync_endpoint(
+    conn_id: str,
+    principal: Principal = Depends(require_permission("oee:configure", audit)),
+) -> dict[str, Any]:
+    try:
+        log_entry = enterprise.trigger_erp_sync(conn_id, max(len(latest), 5))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="erp:sync",
+        resource=f"erp/{conn_id}",
+        outcome="ALLOWED",
+        detail=log_entry["detail"],
+    )
+    return {"synced": True, "sync_log": log_entry}
+
+
+@app.post("/api/v1/control/command", status_code=200)
+async def execute_control_command_endpoint(
+    payload: ControlCommandPayload,
+    principal: Principal = Depends(require_permission("oee:configure", audit)),
+) -> dict[str, Any]:
+    result = enterprise.evaluate_control_command(
+        machine_id=payload.machine_id,
+        command_type=payload.command_type,
+        target_parameter=payload.target_parameter,
+        requested_value=payload.requested_value,
+        actor=principal.actor,
+        role=principal.role,
+    )
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action=f"control:{payload.command_type.lower()}",
+        resource=f"machine/{payload.machine_id}",
+        outcome=result["status"],
+        detail=result["interlock_check"],
+    )
+    return {"command": result}
+
+
+@app.post("/api/v1/ai/ask", status_code=200)
+def ask_ai_industrial_assistant_endpoint(payload: AiQueryPayload) -> dict[str, Any]:
+    suite_data = enterprise_suite_endpoint()
+    return enterprise.answer_ai_question(payload.question, suite_data)
+
+
+@app.get("/api/v1/reports/shift.csv")
+def export_shift_csv() -> Response:
+    apply_stale_watchdog()
+    items = list(latest.values())
+    oee_summary = summary()
+    csv_data = commercial.generate_shift_csv(items, oee_summary)
+    return Response(
+        content=csv_data.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="smart-factor-shift-report-ax.csv"'},
+    )
+
+
+@app.get("/api/v1/audit-logs")
+async def get_audit_logs(
+    limit: int = 50,
+    principal: Principal = Depends(require_permission("audit:read", audit)),
+) -> dict[str, Any]:
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="audit:read",
+        resource="audit_logs",
+        outcome="ALLOWED",
+        detail=f"Queried recent {limit} audit log entries",
+    )
+    logs = await asyncio.to_thread(audit.recent, limit)
+    return {"actor": principal.actor, "role": principal.role, "count": len(logs), "logs": logs}
+
+
+@app.get("/api/v1/rbac/roles")
+def list_rbac_roles() -> dict[str, list[str]]:
+    return {role: sorted(perms) for role, perms in ROLE_PERMISSIONS.items()}
+
+
+@app.get("/api/v1/machines")
+def machines() -> list[dict[str, Any]]:
+    apply_stale_watchdog()
+    return [latest[key].model_dump(mode="json") for key in sorted(latest.keys())]
+
+
+@app.get("/api/v1/summary")
+def summary() -> dict[str, Any]:
+    apply_stale_watchdog()
+    items = list(latest.values())
+    running = sum(1 for item in items if item.state_desc.upper() == "RUNNING")
+    faults = sum(1 for item in items if item.state_desc.upper() in {"FAULT", "ERROR"})
+    idle = sum(1 for item in items if item.state_desc.upper() == "IDLE")
+    disconnected = sum(1 for item in items if item.state_desc.upper() == "DISCONNECTED" or item.status == -1)
+    power = round(sum(item.power_kw for item in items), 2)
+    total = sum(item.total_count for item in items)
+    good = sum(item.good_count for item in items)
+    rejects = sum(item.reject_count for item in items)
+    oee_metrics = compute_oee_metrics(items)
+    return {
+        "machines": len(items),
+        "running": running,
+        "idle": idle,
+        "faults": faults,
+        "disconnected": disconnected,
+        "power_kw": power,
+        "total_count": total,
+        "good_count": good,
+        "reject_count": rejects,
+        "availability_pct": oee_metrics["availability_pct"],
+        "performance_pct": oee_metrics["performance_pct"],
+        "quality_pct": oee_metrics["quality_pct"],
+        "oee_estimate": oee_metrics["oee_pct"],
+        "ideal_cycle_time_ms": oee_metrics["ideal_cycle_time_ms"],
+        "samples": sum(counts.values()),
+        "spool_pending": spool.count()["total"],
+    }
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    await hub.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        hub.disconnect(websocket)

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+node_modules/
+dist/
+*.log
+*.iso
+.manus/
+# Runtime-only MQTT security material
+backend/.env
+deploy/mosquitto/passwd
+deploy/mosquitto/acl
+deploy/mosquitto/certs/
+deploy/nodered/flows_cred.json
+deploy/nodered/settings.js
