@@ -38,7 +38,6 @@ export default function App() {
   const [activePage, setActivePage] = useState(initialRoute.page);
   const [activeTab, setActiveTab] = useState(initialRoute.tab);
   const [selectedMachineId, setSelectedMachineId] = useState(initialRoute.machine || 'M-001');
-  const [selectedFactory, setSelectedFactory] = useState('f1');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [lang, setLang] = useState('ar');
@@ -91,6 +90,12 @@ export default function App() {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     window.location.hash = `#/${safePage}${suffix}`;
   }, []);
+
+  // Sync document language & RTL/LTR direction for native inputs and scrollbars
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    document.documentElement.dir = isAr ? 'rtl' : 'ltr';
+  }, [lang, isAr]);
 
   // Sync browser Back/Forward hash changes
   useEffect(() => {
@@ -265,6 +270,10 @@ export default function App() {
   };
 
   const machines = suite?.machines || [];
+  const activeBranch = useMemo(
+    () => (suite?.factories || []).find((f) => f.active) || (suite?.factories || [])[0] || null,
+    [suite]
+  );
   const activeAlarms = suite?.alarms_center?.active_alarms || [];
   const unackedCount = useMemo(() => activeAlarms.filter((a) => !a.acknowledged).length, [activeAlarms]);
   const plcLiveCount = useMemo(() => machines.filter((m) => m.data_quality === 'LIVE_VALID').length, [machines]);
@@ -276,6 +285,13 @@ export default function App() {
       dir={isAr ? 'rtl' : 'ltr'}
     >
       {toast && <div className="sf-toast">{toast}</div>}
+      {mobileMenuOpen && (
+        <div
+          className="sf-mobile-backdrop"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+      )}
 
       <Sidebar
         activePage={activePage}
@@ -290,9 +306,8 @@ export default function App() {
 
       <div className="sf-main">
         <Topbar
-          factories={suite?.factories}
-          selectedFactory={selectedFactory}
-          onSelectFactory={setSelectedFactory}
+          activeBranch={activeBranch}
+          onOpenBranchesAdmin={() => navigate('admin', 'branches')}
           health={suite?.health}
           wsConnected={wsConnected}
           plcLiveCount={plcLiveCount}
@@ -310,17 +325,6 @@ export default function App() {
             title={isAr ? currentNav.title_ar : currentNav.title_en}
             subtitle={isAr ? currentNav.subtitle_ar : currentNav.subtitle_en}
           />
-
-          {selectedFactory !== 'f1' && (
-            <NoticeBanner
-              tone="warn"
-              title={isAr ? 'الفرع المختار غير مهيأ حاليًا (Not Configured)' : 'Selected Branch Not Configured'}
-            >
-              {isAr
-                ? 'هذا الفرع مسجل ضمن الهيكل متعدد الفروع ولكنه غير متصل بعد بعقدة تشغيل محلية. البيانات المعروضة حاليًا واردة من الفرع النشط (f1).'
-                : 'This branch is registered in the multi-branch hierarchy but has no active local Branch Node yet. Showing telemetry from active branch f1.'}
-            </NoticeBanner>
-          )}
 
           {loadError && (
             <NoticeBanner

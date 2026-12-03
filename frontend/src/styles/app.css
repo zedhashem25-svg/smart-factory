@@ -241,27 +241,53 @@ code,
   cursor: pointer;
 }
 
-.sf-branch-select {
-  display: flex;
+.sf-branch-indicator {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.sf-branch-select label {
-  color: var(--text-muted);
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.sf-branch-select select {
-  background: var(--bg-surface-2);
-  color: var(--text-primary);
-  border: 1px solid var(--border-subtle);
+  gap: 8px;
+  padding: 5px 11px;
   border-radius: var(--radius-sm);
-  padding: 5px 8px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
   font-size: 12px;
-  max-width: 220px;
+  font-weight: 600;
+  cursor: pointer;
+  max-width: 340px;
+}
+
+.sf-branch-indicator:hover {
+  border-color: var(--accent);
+}
+
+.sf-branch-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--st-running);
+  flex-shrink: 0;
+}
+
+.sf-branch-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sf-branch-tag {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  flex-shrink: 0;
+}
+
+.sf-mobile-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 23, 0.55);
+  z-index: 25;
 }
 
 .sf-status-chip {

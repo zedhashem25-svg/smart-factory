@@ -21,6 +21,12 @@ export function IntegrationsPage({
 }) {
   const isAr = lang === 'ar';
   const integrations = suite?.integrations || { erp_connectors: [], sync_logs: [] };
+  // Enforce ERP-neutral UI: exclude legacy vendor-specific Dynamics AX entries
+  const isLegacyDynamics = (item) =>
+    item?.conn_id === 'erp-dynamics' ||
+    String(item?.erp_type || '').toLowerCase().includes('dynamics');
+  const connectors = (integrations.erp_connectors || []).filter((c) => !isLegacyDynamics(c));
+  const syncLogs = (integrations.sync_logs || []).filter((l) => !isLegacyDynamics(l));
   const tab = TABS.some((t) => t.id === activeTab) ? activeTab : 'connectors';
 
   const [form, setForm] = useState({
@@ -60,13 +66,19 @@ export function IntegrationsPage({
       {tab === 'connectors' && (
         <>
           <div className="sf-grid-auto">
-            {(integrations.erp_connectors || []).map((conn) => (
+            {connectors.map((conn) => (
               <div key={conn.conn_id} className="sf-card">
                 <div className="sf-row-between">
                   <strong style={{ fontSize: 13.5 }}>{conn.display_name}</strong>
                   <StatusBadge
-                    label={conn.status}
-                    tone={conn.status?.includes('ACTIVE') ? 'running' : conn.status?.includes('READY') ? 'info' : 'offline'}
+                    label={
+                      conn.conn_id?.startsWith('int-')
+                        ? conn.status
+                        : isAr
+                          ? 'محاكاة / غير متصل'
+                          : 'SIMULATED / STUB'
+                    }
+                    tone={conn.conn_id?.startsWith('int-') ? 'running' : 'demo'}
                   />
                 </div>
                 <span className="txt-muted" style={{ fontSize: 12 }}>
@@ -114,7 +126,6 @@ export function IntegrationsPage({
                     <option value="Custom REST Webhook">Generic REST API / Webhook</option>
                     <option value="SAP">SAP S/4HANA / B1</option>
                     <option value="Oracle">Oracle Fusion / EBS</option>
-                    <option value="Microsoft Dynamics">Microsoft Dynamics 365 / AX</option>
                     <option value="Infor">Infor CloudSuite</option>
                     <option value="Sage">Sage X3</option>
                   </select>
@@ -173,7 +184,7 @@ export function IntegrationsPage({
                 </tr>
               </thead>
               <tbody>
-                {(integrations.sync_logs || []).map((l) => (
+                {syncLogs.map((l) => (
                   <tr key={l.id}>
                     <td><b>{l.erp_type}</b></td>
                     <td><code>{l.direction}</code></td>

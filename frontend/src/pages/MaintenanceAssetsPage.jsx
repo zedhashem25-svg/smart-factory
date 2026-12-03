@@ -11,7 +11,7 @@ import { fmt } from '../utils/format';
 
 const TABS = [
   { id: 'orders', ar: 'أوامر الصيانة (CMMS)', en: 'CMMS Work Orders' },
-  { id: 'spares', ar: 'مخزون قطع الغيار', en: 'Spare Parts Inventory' },
+  { id: 'spares', ar: 'دليل قطع الغيار (عرض فقط)', en: 'Spare Parts Catalog (Read-Only)' },
   { id: 'assets', ar: 'سجل الأصول الصناعية', en: 'Asset Registry' },
 ];
 
@@ -194,19 +194,19 @@ export function MaintenanceAssetsPage({
         </div>
       )}
 
-      {/* TAB 2: SPARE PARTS INVENTORY (Previously missing from UI!) */}
+      {/* TAB 2: SPARE PARTS CATALOG (READ-ONLY REFERENCE — NO INVENTORY TRANSACTIONS YET) */}
       {tab === 'spares' && (
         <section className="sf-card">
           <div className="sf-card-head">
             <div>
-              <h2>{isAr ? 'مخزون قطع الغيار الحرجة' : 'Critical Spare Parts Inventory'}</h2>
+              <h2>{isAr ? 'دليل قطع الغيار الحرجة (للعرض المرجعي فقط)' : 'Critical Spare Parts Catalog (Read-Only Reference)'}</h2>
               <p>
                 {isAr
-                  ? 'عرض بيانات المخزون المتاحة من Backend (للقراءة فقط حاليًا — بدون صرف مخزني بعد).'
-                  : 'Read-only inventory catalog from backend (stock movements not yet implemented).'}
+                  ? 'هذه القائمة مرجعية ثابتة من الخادم الحالي؛ لا يدعم النظام بعد حركات الصرف أو الإضافة أو إدارة المخازن الفعلية.'
+                  : 'Static reference list from backend; actual stock movements (issue/receive/reorder) and warehouse management are not implemented yet.'}
               </p>
             </div>
-            <DataSourceBadge type="IN_MEMORY" lang={lang} />
+            <DataSourceBadge type="NOT_CONFIGURED" lang={lang} customLabel={isAr ? 'عرض فقط — بدون نظام مخازن' : 'Read-Only — No Inventory Engine'} />
           </div>
           {(cmms.spare_parts || []).length === 0 ? (
             <EmptyState message={isAr ? 'لا توجد قطع غيار مسجلة.' : 'No spare parts found.'} />
@@ -218,9 +218,9 @@ export function MaintenanceAssetsPage({
                     <th>{isAr ? 'الكود' : 'Part Code'}</th>
                     <th>{isAr ? 'الاسم' : 'Name'}</th>
                     <th>{isAr ? 'الفئة' : 'Category'}</th>
-                    <th>{isAr ? 'الرصيد' : 'In Stock'}</th>
+                    <th>{isAr ? 'كمية مرجعية (ثابتة)' : 'Ref. Qty (Static)'}</th>
                     <th>{isAr ? 'الحد الأدنى' : 'Min Qty'}</th>
-                    <th>{isAr ? 'سعر الوحدة' : 'Unit Cost (EGP)'}</th>
+                    <th>{isAr ? 'التكلفة المرجعية (ج.م)' : 'Ref. Cost (EGP)'}</th>
                     <th>{isAr ? 'الماكينات المتوافقة' : 'Compatible'}</th>
                   </tr>
                 </thead>

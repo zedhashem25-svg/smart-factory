@@ -1,7 +1,6 @@
 export function Topbar({
-  factories,
-  selectedFactory,
-  onSelectFactory,
+  activeBranch,
+  onOpenBranchesAdmin,
   health,
   wsConnected,
   plcLiveCount,
@@ -17,6 +16,14 @@ export function Topbar({
   const dbOk = health?.database === 'up';
   const mqttOk = health?.mqtt === 'connected';
 
+  const branchLabel = activeBranch
+    ? isAr
+      ? activeBranch.factory_name_ar
+      : activeBranch.factory_name_en
+    : isAr
+      ? 'عقدة الفرع المحلي (f1)'
+      : 'Local Branch Node (f1)';
+
   return (
     <header className="sf-topbar">
       <div className="sf-topbar-left">
@@ -29,20 +36,23 @@ export function Topbar({
           ☰
         </button>
 
-        <div className="sf-branch-select">
-          <label htmlFor="branch-select">{isAr ? 'الفرع:' : 'Branch:'}</label>
-          <select
-            id="branch-select"
-            value={selectedFactory}
-            onChange={(e) => onSelectFactory(e.target.value)}
-          >
-            {(factories || []).map((f) => (
-              <option key={f.factory_id} value={f.factory_id}>
-                {isAr ? f.factory_name_ar : f.factory_name_en}
-              </option>
-            ))}
-          </select>
-        </div>
+        {/* Static read-only indicator — no fake multi-branch switching */}
+        <button
+          type="button"
+          className="sf-branch-indicator"
+          onClick={onOpenBranchesAdmin}
+          title={
+            isAr
+              ? 'هذا الفرع يعمل كعقدة محلية مستقلة — التبديل بين الفروع المتعددة قيد التطوير للمراحل القادمة'
+              : 'Running on local autonomous branch node — multi-branch switching is planned for a future phase'
+          }
+        >
+          <span className="sf-branch-dot" />
+          <span className="sf-branch-name">{branchLabel}</span>
+          <span className="sf-branch-tag">
+            {isAr ? 'عقدة محلية' : 'Local Node'}
+          </span>
+        </button>
       </div>
 
       <div className="sf-topbar-center">

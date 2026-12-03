@@ -27,11 +27,12 @@ export function AdminSettingsPage({ suite, lang, activeTab, onChangeTab }) {
         <div className="sf-stack" style={{ gap: 16 }}>
           <NoticeBanner
             tone="info"
-            title={isAr ? 'المعمارية المعتمدة: تشغيل محلي مستقل لكل فرع (Zero External Cloud)' : 'Approved Architecture: Autonomous On-Prem Branch Nodes'}
+            title={isAr ? 'إدارة الفروع والتبديل الفعلي غير منفذين بعد — تعمل هذه الواجهة على عقدة الفرع المحلي الحالية فقط' : 'Multi-Branch Switching Not Implemented Yet — Connected to Local Branch Node Only'}
+            action={<DataSourceBadge type="NOT_CONFIGURED" lang={lang} customLabel={isAr ? 'التبديل متعدد الفروع قيد التخطيط' : 'Multi-Branch Planned'} />}
           >
             {isAr
-              ? 'يعمل كل فرع على خادم محلي مستقل (Branch Server) بقاعدة بياناته وNode-RED وMosquitto الخاصين به، مع استمرار التشغيل الكامل عند انقطاع الاتصال بالمقر الرئيسي. إدارة الفروع المركزية والمزامنة مخططة في المعمارية الموثقة.'
-              : 'Each factory branch runs on its own on-premises Branch Server with local DB, Node-RED, and Mosquitto, staying 100% operational if HQ connectivity drops. Central HQ sync is architected for future phases.'}
+              ? 'وفق المعمارية المعتمدة (On-Premises)، يمتلك كل فرع خادمًا محليًا مستقلاً (Branch Server) بقاعدة بياناته وNode-RED وMosquitto. تعرض هذه الواجهة حاليًا بيانات العقدة المحلية النشطة (f1) فقط، بينما سيتم تفعيل الربط والمزامنة المركزية بين الفروع في المراحل القادمة.'
+              : 'Per the approved on-premises architecture, each branch operates on its own autonomous Branch Server. This UI currently serves the active local node (f1) only; central cross-branch aggregation and switching will be implemented in a future phase.'}
           </NoticeBanner>
 
           <div className="sf-grid-2">
@@ -39,7 +40,10 @@ export function AdminSettingsPage({ suite, lang, activeTab, onChangeTab }) {
               <div key={`${f.factory_id}-${f.site_id}`} className="sf-card">
                 <div className="sf-row-between">
                   <strong>{isAr ? f.factory_name_ar : f.factory_name_en}</strong>
-                  <StatusBadge label={f.data_status} tone={f.active ? 'running' : 'offline'} />
+                  <StatusBadge
+                    label={f.active ? (isAr ? 'العقدة المحلية النشطة' : 'LOCAL NODE ACTIVE') : (isAr ? 'غير مهيأ (مستقبلي)' : 'NOT CONFIGURED')}
+                    tone={f.active ? 'running' : 'offline'}
+                  />
                 </div>
                 <p className="txt-muted" style={{ margin: 0, fontSize: 13 }}>
                   {isAr ? f.site_name_ar : f.site_name_en}
