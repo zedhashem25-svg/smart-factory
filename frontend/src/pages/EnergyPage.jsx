@@ -25,13 +25,13 @@ export function EnergyPage({ suite, lang, activeTab, onChangeTab }) {
       <TabBar tabs={TABS} activeTab={tab} onChange={onChangeTab} lang={lang} />
 
       <NoticeBanner
-        tone="demo"
-        title={isAr ? 'ملاحظة دقة القياسات الكهربائية' : 'Electrical Telemetry Provenance'}
-        action={<DataSourceBadge type="DERIVED" lang={lang} />}
+        tone="info"
+        title={isAr ? 'مصدر القياسات الكهربائية والطاقة (Phase 3B)' : 'Energy & Electrical Telemetry Provenance'}
+        action={<DataSourceBadge type="STREAM" lang={lang} customLabel={isAr ? 'تكامل زمني فعلي (kWh)' : 'Time-Integrated kWh'} />}
       >
         {isAr
-          ? 'قيم القدرة الفعالة (kW) والتيار والجهد واردة من بث الماكينات، بينما تفصيل الأطوار الثلاثة (L1/L2/L3) والتوقعات اليومية/الشهرية وحالة UPS مشتقة تقديريًا لحين ربط عدادات ثلاثية الأطوار فعلية.'
-          : 'Active power (kW), current, and line voltage come from the telemetry stream; per-phase L1/L2/L3 splits, daily/monthly forecasts, and UPS readings are currently derived/static until 3-phase meters are commissioned.'}
+          ? 'يُحسب استهلاك الطاقة (kWh) بالتكامل الزمني شبه المنحرف (Trapezoidal Integration) لقراءات القدرة الفعلية (kW) في PostgreSQL. عند غياب عداد ثلاثي الأطوار حقيقي، تظهر الفازات L1/L2/L3 كـ «غير مقاس (Not Metered)» دون أي قيم مصطنعة.'
+          : 'Energy (kWh) is computed via trapezoidal time integration of real power_kw readings in PostgreSQL. When per-phase 3-phase meters are absent, L1/L2/L3 columns honestly display Not Metered without synthetic values.'}
       </NoticeBanner>
 
       <div className="sf-grid-4">
@@ -101,9 +101,9 @@ export function EnergyPage({ suite, lang, activeTab, onChangeTab }) {
         <section className="sf-card">
           <div className="sf-card-head">
             <div>
-              <h2>{isAr ? 'تفصيل الأطوار الثلاثة (تقديري مشتق)' : '3-Phase Breakdown (Derived Estimate)'}</h2>
+              <h2>{isAr ? 'تفصيل الأطوار الثلاثة (L1 / L2 / L3)' : '3-Phase Electrical Metering (L1 / L2 / L3)'}</h2>
             </div>
-            <DataSourceBadge type="DERIVED" lang={lang} />
+            <DataSourceBadge type="NOT_CONFIGURED" lang={lang} customLabel={isAr ? 'يتطلب عداد 3-Phase لكل فاز' : 'Requires Per-Phase 3P Meter'} />
           </div>
           <div className="sf-table-wrap">
             <table className="sf-table">
@@ -115,27 +115,43 @@ export function EnergyPage({ suite, lang, activeTab, onChangeTab }) {
                   <th>V (L1 / L2 / L3)</th>
                   <th>A (L1 / L2 / L3)</th>
                   <th>{isAr ? 'عدم الاتزان' : 'Imbalance'}</th>
+                  <th>{isAr ? 'الموثوقية' : 'Reliability'}</th>
                 </tr>
               </thead>
               <tbody>
-                {machines.map((m) => (
-                  <tr key={m.machine_id}>
-                    <td><span className="sf-code-pill">{m.machine_id}</span></td>
-                    <td dir="ltr">
-                      {fmt(m.electrical?.active_power_kw, 1)} / {fmt(m.electrical?.apparent_power_kva, 1)} / {fmt(m.electrical?.reactive_power_kvar, 1)}
-                    </td>
-                    <td dir="ltr">{fmt(m.electrical?.power_factor, 2)}</td>
-                    <td dir="ltr">
-                      {fmt(m.electrical?.voltage_l1_v, 1)} / {fmt(m.electrical?.voltage_l2_v, 1)} / {fmt(m.electrical?.voltage_l3_v, 1)} V
-                    </td>
-                    <td dir="ltr">
-                      {fmt(m.electrical?.current_l1_a, 1)} / {fmt(m.electrical?.current_l2_a, 1)} / {fmt(m.electrical?.current_l3_a, 1)} A
-                    </td>
-                    <td dir="ltr">
-                      {m.electrical?.voltage_imbalance_pct}% / {m.electrical?.current_imbalance_pct}%
-                    </td>
-                  </tr>
-                ))}
+                {machines.map((m) => {
+                  const has3p = Boolean(m.electrical?.three_phase_metered);
+                  return (
+                    <tr key={m.machine_id}>
+                      <td><span className="sf-code-pill">{m.machine_id}</span></td>
+                      <td dir="ltr">
+                        {fmt(m.electrical?.active_power_kw, 1)} / {fmt(m.electrical?.apparent_power_kva, 1)} / {fmt(m.electrical?.reactive_power_kvar, 1)}
+                      </td>
+                      <td dir="ltr">{fmt(m.electrical?.power_factor, 2)}</td>
+                      <td dir="ltr">
+                        {has3p
+                          ? `${fmt(m.electrical.voltage_l1_v, 1)} / ${fmt(m.electrical.voltage_l2_v, 1)} / ${fmt(m.electrical.voltage_l3_v, 1)} V`
+                          : isAr ? 'غير مقاس' : 'Not Metered'}
+                      </td>
+                      <td dir="ltr">
+                        {has3p
+                          ? `${fmt(m.electrical.current_l1_a, 1)} / ${fmt(m.electrical.current_l2_a, 1)} / ${fmt(m.electrical.current_l3_a, 1)} A`
+                          : isAr ? 'غير مقاس' : 'Not Metered'}
+                      </td>
+                      <td dir="ltr">
+                        {has3p
+                          ? `${m.electrical.voltage_imbalance_pct}% / ${m.electrical.current_imbalance_pct}%`
+                          : '—'}
+                      </td>
+                      <td>
+                        <StatusBadge
+                          label={has3p ? (isAr ? '3-Phase مقاس' : '3P Metered') : (isAr ? 'قناة مفردة فقط' : 'Single Channel')}
+                          tone={has3p ? 'running' : 'offline'}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

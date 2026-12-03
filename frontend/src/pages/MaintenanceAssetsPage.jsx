@@ -60,13 +60,13 @@ export function MaintenanceAssetsPage({
       <TabBar tabs={TABS} activeTab={tab} onChange={onChangeTab} lang={lang} />
 
       <NoticeBanner
-        tone="warn"
-        title={isAr ? 'حالة تخزين CMMS والأصول' : 'CMMS & Assets Persistence Notice'}
-        action={<DataSourceBadge type="IN_MEMORY" lang={lang} />}
+        tone="ok"
+        title={isAr ? 'حالة تخزين CMMS والأصول (PostgreSQL)' : 'CMMS & Assets Persistence (PostgreSQL)'}
+        action={<StatusBadge label="PostgreSQL" tone="running" />}
       >
         {isAr
-          ? 'أوامر الصيانة ومخزون قطع الغيار وسجل الأصول تعمل حاليًا بالبيانات المبدئية في الذاكرة (تُعاد عند إعادة تشغيل الخادم) لحين ربطها بجداول PostgreSQL.'
-          : 'CMMS orders, spare parts, and asset records currently run on seeded in-memory state (reset on backend restart) until PostgreSQL CRUD repositories are completed.'}
+          ? 'أوامر الصيانة (CMMS) وسجل الأصول الصناعية محفوظة الآن بصفة دائمة في PostgreSQL ومعزولة لكل فرع. دليل قطع الغيار لا يزال للعرض المرجعي فقط.'
+          : 'CMMS work orders and industrial assets are now persisted in PostgreSQL with branch isolation. Spare parts remain a read-only reference catalog.'}
       </NoticeBanner>
 
       <div className="sf-grid-4">

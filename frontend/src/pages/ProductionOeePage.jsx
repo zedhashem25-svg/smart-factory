@@ -35,13 +35,18 @@ export function ProductionOeePage({
       <TabBar tabs={TABS} activeTab={tab} onChange={onChangeTab} lang={lang} />
 
       <NoticeBanner
-        tone="warn"
-        title={isAr ? 'شفافية البيانات والحسابات (المرحلة الحالية)' : 'Calculation & Persistence Notice'}
-        action={<DataSourceBadge type="IN_MEMORY" lang={lang} />}
+        tone="info"
+        title={isAr ? 'محرك OEE الزمني الفعلي (PostgreSQL Time-Series — Phase 3B)' : 'Real Time-Series OEE Engine (PostgreSQL — Phase 3B)'}
+        action={
+          <StatusBadge
+            label={oee.oee_reliability || 'INSUFFICIENT_DATA'}
+            tone={oee.oee_reliability === 'VERIFIED_TIMESERIES' ? 'running' : oee.oee_reliability === 'PARTIAL_DATA' ? 'idle' : 'offline'}
+          />
+        }
       >
         {isAr
-          ? 'تعديلات أوامر الشغل وتوثيق التوقفات محفوظة مؤقتًا في الذاكرة حتى ربط جداول PostgreSQL في المرحلة التالية، وإتاحة OEE الحالية تعكس اللقطة اللحظية للماكينات.'
-          : 'Work order edits and downtime annotations are currently stored in-memory until PostgreSQL repositories are wired; current OEE availability reflects instantaneous machine state.'}
+          ? 'تُحسب الإتاحة والأداء والجودة من التكامل الزمني الفعلي لقراءات PostgreSQL داخل نافذة الوردية (مع فصل التوقف المخطط عن غير المخطط واستبعاد فجوات البيانات المفقودة).'
+          : 'Availability, Performance, and Quality are integrated from real PostgreSQL time-series intervals (separating Planned vs Unplanned downtime and excluding missing-data gaps).'}
       </NoticeBanner>
 
       {tab === 'orders' && (
@@ -150,11 +155,47 @@ export function ProductionOeePage({
       {tab === 'oee' && (
         <>
           <div className="sf-grid-4">
-            <KpiCard label={isAr ? 'الإتاحة (Availability)' : 'Availability'} value={`${fmt(oee.availability_pct, 1)}%`} tone="running" />
-            <KpiCard label={isAr ? 'الأداء (Performance)' : 'Performance'} value={`${fmt(oee.performance_pct, 1)}%`} tone="info" />
-            <KpiCard label={isAr ? 'الجودة (Quality)' : 'Quality'} value={`${fmt(oee.quality_pct, 1)}%`} tone="running" />
-            <KpiCard label={isAr ? 'الكفاءة الكلية (OEE)' : 'Overall OEE'} value={`${fmt(oee.oee_estimate, 1)}%`} tone="idle" />
+            <KpiCard label={isAr ? 'الإتاحة (Availability)' : 'Availability'} value={oee.availability_pct != null ? `${fmt(oee.availability_pct, 1)}%` : '—'} tone="running" />
+            <KpiCard label={isAr ? 'الأداء (Performance)' : 'Performance'} value={oee.performance_pct != null ? `${fmt(oee.performance_pct, 1)}%` : '—'} tone="info" />
+            <KpiCard label={isAr ? 'الجودة (Quality)' : 'Quality'} value={oee.quality_pct != null ? `${fmt(oee.quality_pct, 1)}%` : '—'} tone="running" />
+            <KpiCard label={isAr ? 'الكفاءة الكلية (OEE)' : 'Overall OEE'} value={oee.oee_estimate != null ? `${fmt(oee.oee_estimate, 1)}%` : '—'} tone="idle" />
           </div>
+
+          {oee.oee_breakdown && (
+            <section className="sf-card">
+              <div className="sf-card-head">
+                <div>
+                  <h2>{isAr ? 'تفاصيل تدقيق معادلة OEE (Audit Breakdown)' : 'OEE Formula Audit Breakdown'}</h2>
+                </div>
+                <StatusBadge
+                  label={oee.oee_reliability || 'INSUFFICIENT_DATA'}
+                  tone={oee.oee_reliability === 'VERIFIED_TIMESERIES' ? 'running' : 'idle'}
+                />
+              </div>
+              <div className="sf-grid-4">
+                <div className="sf-subcard">
+                  <span className="txt-muted" style={{ fontSize: 11.5 }}>{isAr ? 'زمن التشغيل الفعلي (Run)' : 'Run Time'}</span>
+                  <strong dir="ltr">{fmt(oee.oee_breakdown.run_time_sec / 60, 1)} min</strong>
+                </div>
+                <div className="sf-subcard">
+                  <span className="txt-muted" style={{ fontSize: 11.5 }}>{isAr ? 'زمن الإنتاج المخطط' : 'Planned Prod. Time'}</span>
+                  <strong dir="ltr">{fmt(oee.oee_breakdown.planned_production_time_sec / 60, 1)} min</strong>
+                </div>
+                <div className="sf-subcard">
+                  <span className="txt-muted" style={{ fontSize: 11.5 }}>{isAr ? 'توقف مخطط / غير مخطط' : 'Planned / Unplanned'}</span>
+                  <strong dir="ltr">
+                    {fmt(oee.oee_breakdown.planned_downtime_sec / 60, 1)} / {fmt(oee.oee_breakdown.unplanned_stop_time_sec / 60, 1)} min
+                  </strong>
+                </div>
+                <div className="sf-subcard">
+                  <span className="txt-muted" style={{ fontSize: 11.5 }}>{isAr ? 'فجوة بيانات مفقودة' : 'Missing Data Gap'}</span>
+                  <strong className={oee.oee_breakdown.missing_data_sec > 60 ? 'txt-warn' : ''} dir="ltr">
+                    {fmt(oee.oee_breakdown.missing_data_sec / 60, 1)} min ({fmt(oee.oee_breakdown.sample_count, 0)} samples)
+                  </strong>
+                </div>
+              </div>
+            </section>
+          )}
 
           <div className="sf-grid-2">
             <section className="sf-card">

@@ -247,6 +247,9 @@ class CommercialStore:
         actor: str = "operator-01",
         state_desc: str = "FAULT",
         branch_id: str = "f1",
+        downtime_type: str = "UNPLANNED",
+        work_order_code: str = "",
+        event_key: str | None = None,
     ) -> dict[str, Any]:
         wo = self.work_orders.get(machine_id, DEFAULT_WORK_ORDERS["M-001"])
         hr_cost = float(wo.get("downtime_hour_cost_egp", 6500.0))
@@ -264,12 +267,16 @@ class CommercialStore:
             "note": note or "تم التوثيق من شاشة صالة الإنتاج",
             "actor": actor,
             "branch_id": branch_id,
+            "downtime_type": str(downtime_type).upper(),
+            "work_order_code": work_order_code or wo.get("order_code", ""),
+            "event_key": event_key,
         }
         if self.repo is not None:
             # Do NOT swallow DB errors; fail fast with 503 if PostgreSQL is down
             entry = self.repo.insert_downtime_event(entry, branch_id=branch_id)
         self._next_event_id = max(self._next_event_id + 1, int(entry["id"]) + 1)
-        self.downtime_events.appendleft(entry)
+        if not entry.get("deduplicated"):
+            self.downtime_events.appendleft(entry)
         return entry
 
     def update_work_order(
@@ -309,6 +316,7 @@ class CommercialStore:
         oee_summary: dict[str, Any],
         *,
         branch_id: str | None = None,
+        timeseries_reports: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         enriched_machines: list[dict[str, Any]] = []
         active_alerts: list[dict[str, Any]] = []
@@ -353,22 +361,37 @@ class CommercialStore:
             speed_loss_egp = round(lost_parts * unit_val, 1)
             scrap_loss_egp = round(int(item.reject_count) * unit_val, 1)
 
-            energy_kwh = round(self.machine_energy_kwh.get(m_id, 105.0), 1)
-            idle_kwh = round(self.machine_idle_kwh.get(m_id, 6.0), 1)
+            ts_rep = (timeseries_reports or {}).get(m_id)
+            ts_energy = ts_rep["energy"] if ts_rep else {}
+            if ts_rep and ts_energy.get("energy_kwh") is not None:
+                energy_kwh = round(float(ts_energy["energy_kwh"]), 2)
+                idle_kwh = round(float(ts_energy.get("idle_kwh") or 0.0), 2)
+            else:
+                energy_kwh = 0.0
+                idle_kwh = 0.0
             energy_cost_egp = round(energy_kwh * self.electricity_tariff_egp, 1)
             idle_waste_egp = round(idle_kwh * self.electricity_tariff_egp, 1)
-            sec_per_1000 = round((energy_kwh / max(item.good_count, 1)) * 1000.0, 2)
+            delta_good_win = int(ts_rep["audit_breakdown"]["delta_good_count"]) if ts_rep else 0
+            sec_per_1000 = round((energy_kwh / delta_good_win) * 1000.0, 2) if delta_good_win > 0 else 0.0
 
             completion_pct = round(min((item.good_count / max(target_qty, 1)) * 100.0, 100.0), 1)
             remaining_qty = max(target_qty - int(item.good_count), 0)
             eff_cycle_s = (actual_ms / 1000.0) if actual_ms > 0 else (ideal_ms / 1000.0)
             eta_minutes = int(round((remaining_qty * eff_cycle_s) / 60.0))
 
-            # Per-machine OEE
-            m_avail = 100.0 if state_upper == "RUNNING" else 0.0
-            m_perf = round(min((ideal_ms / actual_ms) * 100.0, 100.0), 1) if (state_upper == "RUNNING" and actual_ms > 0) else 0.0
-            m_qual = round((item.good_count / max(item.good_count + item.reject_count, 1)) * 100.0, 1)
-            m_oee = round((m_avail / 100.0) * (m_perf / 100.0) * (m_qual / 100.0) * 100.0, 1)
+            # Per-machine OEE from real PostgreSQL time-series (NULL if insufficient data)
+            if ts_rep and ts_rep.get("oee_pct") is not None:
+                m_oee = ts_rep["oee_pct"]
+                m_perf = ts_rep["performance_pct"]
+                m_qual = ts_rep["quality_pct"]
+                m_avail = ts_rep["availability_pct"]
+                m_oee_reliability = ts_rep["data_reliability"]
+            else:
+                m_oee = None
+                m_perf = ts_rep["performance_pct"] if ts_rep else None
+                m_qual = ts_rep["quality_pct"] if ts_rep else None
+                m_avail = ts_rep["availability_pct"] if ts_rep else None
+                m_oee_reliability = "INSUFFICIENT_DATA"
 
             spark_p = list(self.sparklines_power.get(m_id, [item.power_kw]))
             spark_c = list(self.sparklines_cycle.get(m_id, [item.cycle_time_ms]))
@@ -396,8 +419,12 @@ class CommercialStore:
                 "idle_waste_egp": idle_waste_egp,
                 "sec_kwh_per_1000": sec_per_1000,
                 "machine_oee_pct": m_oee,
+                "machine_avail_pct": m_avail,
                 "machine_perf_pct": m_perf,
                 "machine_qual_pct": m_qual,
+                "oee_reliability": m_oee_reliability,
+                "oee_breakdown": ts_rep["audit_breakdown"] if ts_rep else None,
+                "timeseries_energy": ts_energy,
                 "sparkline_power": spark_p,
                 "sparkline_cycle": spark_c,
             })

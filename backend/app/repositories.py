@@ -116,7 +116,8 @@ class OperationalRepository:
                 rows = conn.execute(
                     """
                     SELECT id, ts, machine_id, state_desc, duration_min, reason_code,
-                           reason_label_ar, cost_loss_egp, note, actor, branch_id
+                           reason_label_ar, cost_loss_egp, note, actor, branch_id,
+                           downtime_type, work_order_code, event_key
                     FROM downtime_events
                     WHERE branch_id = %s
                     ORDER BY ts DESC, id DESC
@@ -128,7 +129,8 @@ class OperationalRepository:
                 rows = conn.execute(
                     """
                     SELECT id, ts, machine_id, state_desc, duration_min, reason_code,
-                           reason_label_ar, cost_loss_egp, note, actor, branch_id
+                           reason_label_ar, cost_loss_egp, note, actor, branch_id,
+                           downtime_type, work_order_code, event_key
                     FROM downtime_events
                     ORDER BY ts DESC, id DESC
                     LIMIT %s
@@ -144,18 +146,24 @@ class OperationalRepository:
             ]
 
     def insert_downtime_event(self, ev: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
+        dt_type = str(ev.get("downtime_type", "UNPLANNED")).upper()
+        if dt_type not in {"PLANNED", "UNPLANNED"}:
+            dt_type = "UNPLANNED"
+        event_key = ev.get("event_key")
         with db_connection() as conn:
             row = conn.execute(
                 """
                 INSERT INTO downtime_events (
                     ts, machine_id, state_desc, duration_min, reason_code,
-                    reason_label_ar, cost_loss_egp, note, actor, branch_id
+                    reason_label_ar, cost_loss_egp, note, actor, branch_id,
+                    downtime_type, work_order_code, event_key
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (branch_id, event_key) WHERE event_key IS NOT NULL DO NOTHING
                 RETURNING id, ts
                 """,
                 (
-                    datetime.now(timezone.utc),
+                    ev.get("ts") if isinstance(ev.get("ts"), datetime) else datetime.now(timezone.utc),
                     ev["machine_id"],
                     ev["state_desc"],
                     float(ev["duration_min"]),
@@ -165,14 +173,355 @@ class OperationalRepository:
                     ev["note"],
                     ev["actor"],
                     branch_id,
+                    dt_type,
+                    ev.get("work_order_code", ""),
+                    event_key,
                 ),
             ).fetchone()
+            if row is None and event_key:
+                existing = conn.execute(
+                    """
+                    SELECT id, ts, machine_id, state_desc, duration_min, reason_code,
+                           reason_label_ar, cost_loss_egp, note, actor, branch_id,
+                           downtime_type, work_order_code, event_key
+                    FROM downtime_events
+                    WHERE branch_id = %s AND event_key = %s
+                    """,
+                    (branch_id, event_key),
+                ).fetchone()
+                if existing:
+                    return {
+                        **dict(existing),
+                        "deduplicated": True,
+                        "ts": existing["ts"].isoformat() if hasattr(existing["ts"], "isoformat") else str(existing["ts"]),
+                    }
             return {
                 **ev,
                 "id": int(row["id"]),
                 "branch_id": branch_id,
+                "downtime_type": dt_type,
+                "deduplicated": False,
                 "ts": row["ts"].isoformat() if hasattr(row["ts"], "isoformat") else str(row["ts"]),
             }
+
+    def sum_downtime_by_machine(
+        self,
+        *,
+        branch_id: str | None,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> dict[str, dict[str, float]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT machine_id,
+                           SUM(CASE WHEN downtime_type = 'PLANNED' THEN duration_min * 60.0 ELSE 0.0 END) AS planned_sec,
+                           SUM(CASE WHEN downtime_type <> 'PLANNED' THEN duration_min * 60.0 ELSE 0.0 END) AS unplanned_sec
+                    FROM downtime_events
+                    WHERE branch_id = %s AND ts >= %s AND ts <= %s
+                    GROUP BY machine_id
+                    """,
+                    (branch_id, window_start, window_end),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT machine_id,
+                           SUM(CASE WHEN downtime_type = 'PLANNED' THEN duration_min * 60.0 ELSE 0.0 END) AS planned_sec,
+                           SUM(CASE WHEN downtime_type <> 'PLANNED' THEN duration_min * 60.0 ELSE 0.0 END) AS unplanned_sec
+                    FROM downtime_events
+                    WHERE ts >= %s AND ts <= %s
+                    GROUP BY machine_id
+                    """,
+                    (window_start, window_end),
+                ).fetchall()
+            return {
+                str(r["machine_id"]): {
+                    "planned_sec": float(r["planned_sec"] or 0.0),
+                    "unplanned_sec": float(r["unplanned_sec"] or 0.0),
+                }
+                for r in rows
+            }
+
+    # ---------------- TELEMETRY WINDOW QUERIES ----------------
+    def load_telemetry_window(
+        self,
+        *,
+        branch_id: str | None,
+        window_start: datetime,
+        window_end: datetime,
+        machine_id: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        conditions = ["ts >= %s", "ts <= %s", "machine_id NOT IN ('ALL', 'GATEWAY', '*')"]
+        params: list[Any] = [window_start, window_end]
+        if branch_id is not None:
+            conditions.append("factory_id = %s")
+            params.append(branch_id)
+        if machine_id is not None:
+            conditions.append("machine_id = %s")
+            params.append(machine_id)
+        where_sql = " AND ".join(conditions)
+        with db_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT ts, factory_id, line_id, machine_id, state_desc, status,
+                       total_count, good_count, reject_count, cycle_time_ms,
+                       power_kw, current_a, voltage_v, pf, temp_c, data_source,
+                       voltage_l1_v, voltage_l2_v, voltage_l3_v,
+                       current_l1_a, current_l2_a, current_l3_a, energy_kwh_total
+                FROM telemetry
+                WHERE {where_sql}
+                ORDER BY machine_id ASC, ts ASC
+                """,
+                params,
+            ).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            m_id = str(r["machine_id"])
+            grouped.setdefault(m_id, []).append(dict(r))
+        return grouped
+
+    # ---------------- SHIFTS ----------------
+    def load_shifts(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM shifts WHERE branch_id = %s ORDER BY start_time_local ASC",
+                    (branch_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM shifts ORDER BY branch_id ASC, start_time_local ASC").fetchall()
+            return [
+                {
+                    **dict(r),
+                    "start_time_local": str(r["start_time_local"]),
+                    "end_time_local": str(r["end_time_local"]),
+                    "updated_at": r["updated_at"].isoformat() if hasattr(r["updated_at"], "isoformat") else str(r["updated_at"]),
+                }
+                for r in rows
+            ]
+
+    def upsert_shift(self, shift: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
+        with db_connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO shifts (
+                    branch_id, shift_code, name_ar, name_en, start_time_local, end_time_local,
+                    planned_break_min, active, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (branch_id, shift_code) DO UPDATE SET
+                    name_ar = EXCLUDED.name_ar,
+                    name_en = EXCLUDED.name_en,
+                    start_time_local = EXCLUDED.start_time_local,
+                    end_time_local = EXCLUDED.end_time_local,
+                    planned_break_min = EXCLUDED.planned_break_min,
+                    active = EXCLUDED.active,
+                    updated_at = NOW()
+                RETURNING *
+                """,
+                (
+                    branch_id,
+                    shift["shift_code"],
+                    shift["name_ar"],
+                    shift["name_en"],
+                    shift["start_time_local"],
+                    shift["end_time_local"],
+                    float(shift.get("planned_break_min", 0.0)),
+                    bool(shift.get("active", True)),
+                ),
+            ).fetchone()
+            return {
+                **dict(row),
+                "start_time_local": str(row["start_time_local"]),
+                "end_time_local": str(row["end_time_local"]),
+                "updated_at": row["updated_at"].isoformat() if hasattr(row["updated_at"], "isoformat") else str(row["updated_at"]),
+            }
+
+    # ---------------- MACHINE PROFILES ----------------
+    def load_machine_profiles(self, *, branch_id: str | None = None) -> dict[str, dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM machine_profiles WHERE branch_id = %s ORDER BY machine_id ASC",
+                    (branch_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM machine_profiles ORDER BY branch_id ASC, machine_id ASC").fetchall()
+            return {str(r["machine_id"]): dict(r) for r in rows}
+
+    def upsert_machine_profile(self, prof: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
+        with db_connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO machine_profiles (
+                    branch_id, machine_id, factory_id, site_id, line_id,
+                    machine_name_ar, machine_name_en, manufacturer, model, serial_number,
+                    machine_type, installation_date, plc_vendor, plc_address, protocol,
+                    mqtt_topic, nodered_flow_id, control_mode, floor_x, floor_y, supported_tags, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (branch_id, machine_id) DO UPDATE SET
+                    line_id = EXCLUDED.line_id,
+                    machine_name_ar = EXCLUDED.machine_name_ar,
+                    machine_name_en = EXCLUDED.machine_name_en,
+                    manufacturer = EXCLUDED.manufacturer,
+                    model = EXCLUDED.model,
+                    serial_number = EXCLUDED.serial_number,
+                    machine_type = EXCLUDED.machine_type,
+                    installation_date = EXCLUDED.installation_date,
+                    plc_vendor = EXCLUDED.plc_vendor,
+                    plc_address = EXCLUDED.plc_address,
+                    protocol = EXCLUDED.protocol,
+                    mqtt_topic = EXCLUDED.mqtt_topic,
+                    control_mode = 'MONITORING_ONLY',
+                    floor_x = EXCLUDED.floor_x,
+                    floor_y = EXCLUDED.floor_y,
+                    updated_at = NOW()
+                RETURNING *
+                """,
+                (
+                    branch_id,
+                    prof["machine_id"],
+                    branch_id,
+                    prof.get("site_id", "s1"),
+                    prof.get("line_id", "l1"),
+                    prof["machine_name_ar"],
+                    prof["machine_name_en"],
+                    prof.get("manufacturer", "Unknown"),
+                    prof.get("model", "Standard"),
+                    prof.get("serial_number", ""),
+                    prof.get("machine_type", "Industrial"),
+                    prof.get("installation_date", "2026-01-01"),
+                    prof.get("plc_vendor", "Standard PLC"),
+                    prof.get("plc_address", "Not Configured"),
+                    prof.get("protocol", "Modbus TCP Read-Only"),
+                    prof.get("mqtt_topic", f"factory/{branch_id}/line/l1/machine/{prof['machine_id']}/telemetry"),
+                    prof.get("nodered_flow_id", "tab-real-plc"),
+                    "MONITORING_ONLY",
+                    int(prof.get("floor_x", 100)),
+                    int(prof.get("floor_y", 100)),
+                    prof.get("supported_tags", "power_kw,current_a,voltage_v,pf,temp_c,cycle_time_ms,total_count,good_count,reject_count"),
+                ),
+            ).fetchone()
+            return dict(row)
+
+    # ---------------- ASSETS REGISTRY ----------------
+    def load_assets(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM assets_registry WHERE branch_id = %s ORDER BY asset_code ASC",
+                    (branch_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM assets_registry ORDER BY branch_id ASC, asset_code ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_asset(self, asset: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
+        with db_connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO assets_registry (
+                    branch_id, asset_code, machine_id, factory_id, site_id, line_id,
+                    asset_name_ar, asset_name_en, category, acquisition_date,
+                    acquisition_value_egp, warranty_until, lifecycle_stage, criticality, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (branch_id, asset_code) DO UPDATE SET
+                    machine_id = EXCLUDED.machine_id,
+                    asset_name_ar = EXCLUDED.asset_name_ar,
+                    asset_name_en = EXCLUDED.asset_name_en,
+                    category = EXCLUDED.category,
+                    acquisition_date = EXCLUDED.acquisition_date,
+                    acquisition_value_egp = EXCLUDED.acquisition_value_egp,
+                    warranty_until = EXCLUDED.warranty_until,
+                    lifecycle_stage = EXCLUDED.lifecycle_stage,
+                    criticality = EXCLUDED.criticality,
+                    updated_at = NOW()
+                RETURNING *
+                """,
+                (
+                    branch_id,
+                    asset["asset_code"],
+                    asset["machine_id"],
+                    branch_id,
+                    asset.get("site_id", "s1"),
+                    asset.get("line_id", "l1"),
+                    asset["asset_name_ar"],
+                    asset["asset_name_en"],
+                    asset.get("category", "Industrial Machinery"),
+                    asset.get("acquisition_date", "2026-01-01"),
+                    float(asset.get("acquisition_value_egp", 0.0)),
+                    asset.get("warranty_until", "2028-01-01"),
+                    asset.get("lifecycle_stage", "OPERATIONAL"),
+                    asset.get("criticality", "B-HIGH"),
+                ),
+            ).fetchone()
+            return dict(row)
+
+    def delete_asset(self, asset_code: str, *, branch_id: str) -> bool:
+        with db_connection(as_dict=False) as conn:
+            cur = conn.execute(
+                "DELETE FROM assets_registry WHERE branch_id = %s AND asset_code = %s",
+                (branch_id, asset_code),
+            )
+            return cur.rowcount > 0
+
+    # ---------------- ALARM RULES ----------------
+    def load_alarm_rules(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM alarm_rules WHERE branch_id = %s ORDER BY rule_id ASC",
+                    (branch_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM alarm_rules ORDER BY branch_id ASC, rule_id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_alarm_rule(self, rule: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
+        with db_connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO alarm_rules (
+                    branch_id, rule_id, metric_key, operator, threshold, severity,
+                    title_ar, title_en, enabled, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (branch_id, rule_id) DO UPDATE SET
+                    metric_key = EXCLUDED.metric_key,
+                    operator = EXCLUDED.operator,
+                    threshold = EXCLUDED.threshold,
+                    severity = EXCLUDED.severity,
+                    title_ar = EXCLUDED.title_ar,
+                    title_en = EXCLUDED.title_en,
+                    enabled = EXCLUDED.enabled,
+                    updated_at = NOW()
+                RETURNING *
+                """,
+                (
+                    branch_id,
+                    rule["rule_id"],
+                    rule["metric_key"],
+                    rule["operator"],
+                    float(rule["threshold"]),
+                    rule["severity"],
+                    rule["title_ar"],
+                    rule["title_en"],
+                    bool(rule.get("enabled", True)),
+                ),
+            ).fetchone()
+            return dict(row)
+
+    def delete_alarm_rule(self, rule_id: str, *, branch_id: str) -> bool:
+        with db_connection(as_dict=False) as conn:
+            cur = conn.execute(
+                "DELETE FROM alarm_rules WHERE branch_id = %s AND rule_id = %s",
+                (branch_id, rule_id),
+            )
+            return cur.rowcount > 0
 
     # ---------------- CMMS WORK ORDERS ----------------
     def load_cmms_orders(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:

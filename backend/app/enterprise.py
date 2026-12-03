@@ -601,6 +601,26 @@ class EnterpriseEngine:
             self.erp_sync_logs = deque(db_sync, maxlen=60)
             self._next_sync_id = max((int(s["id"]) for s in db_sync), default=2) + 1
 
+        # Seed f1 industrial master data into PostgreSQL ONLY if empty
+        if not self.repo.load_machine_profiles(branch_id="f1"):
+            for prof in MACHINE_PROFILES_CATALOG.values():
+                try:
+                    self.repo.upsert_machine_profile(prof, branch_id="f1")
+                except Exception:
+                    pass
+        if not self.repo.load_assets(branch_id="f1"):
+            for asset in ASSETS_REGISTRY_CATALOG:
+                try:
+                    self.repo.upsert_asset(asset, branch_id="f1")
+                except Exception:
+                    pass
+        if not self.repo.load_alarm_rules(branch_id="f1"):
+            for rule in DEFAULT_ALARM_RULES:
+                try:
+                    self.repo.upsert_alarm_rule(rule, branch_id="f1")
+                except Exception:
+                    pass
+
     def _query_db_history_stats(self) -> dict[str, dict[str, Any]]:
         """Query real PostgreSQL telemetry history per machine for authentic MTBF, MTTR, and runtime stats."""
         stats: dict[str, dict[str, Any]] = {}
@@ -675,11 +695,19 @@ class EnterpriseEngine:
             db_erps = self.repo.load_erp_connectors(branch_id=branch_id)
             scoped_sync = self.repo.load_erp_sync_logs(branch_id=branch_id, limit=60)
             scoped_erps = db_erps if branch_id not in (None, "f1") else (db_erps or self.erp_connectors)
+            scoped_profiles = self.repo.load_machine_profiles(branch_id=branch_id)
+            scoped_assets = self.repo.load_assets(branch_id=branch_id)
+            scoped_alarm_rules = self.repo.load_alarm_rules(branch_id=branch_id)
+            scoped_shifts = self.repo.load_shifts(branch_id=branch_id)
         else:
             scoped_cmms = self.cmms_orders
             scoped_ctrl = list(self.control_command_logs)
             scoped_erps = self.erp_connectors
             scoped_sync = list(self.erp_sync_logs)
+            scoped_profiles = MACHINE_PROFILES_CATALOG
+            scoped_assets = [a for a in self.assets if branch_id is None or a.get("factory_id") == branch_id]
+            scoped_alarm_rules = self.alarm_rules
+            scoped_shifts = []
 
         # Enrich machines with Profile, Data Quality status, 3-phase electrical parameters, and MTBF/MTTR
         enterprise_machines: list[dict[str, Any]] = []
@@ -689,7 +717,9 @@ class EnterpriseEngine:
 
         for m in machines:
             m_id = m["machine_id"]
-            prof = MACHINE_PROFILES_CATALOG.get(m_id, MACHINE_PROFILES_CATALOG["M-001"])
+            base_prof = MACHINE_PROFILES_CATALOG.get(m_id, MACHINE_PROFILES_CATALOG["M-001"])
+            db_prof = scoped_profiles.get(m_id)
+            prof = {**base_prof, **db_prof} if db_prof else base_prof
             hist = db_stats.get(m_id, {})
 
             # Determine authentic Data Quality flag from real timestamp
@@ -706,21 +736,14 @@ class EnterpriseEngine:
             else:
                 data_quality = "LIVE_VALID"
 
-            # Electrical calculations from real V, A, kW, PF
+            # Honest Electrical Parameters: NEVER fabricate L1/L2/L3 when 3-phase meters are absent
             p_kw = float(m.get("power_kw") or 0.0)
-            pf = max(float(m.get("pf") or 0.88), 0.1)
-            v_line = float(m.get("voltage_v") or 385.0)
-            i_total = float(m.get("current_a") or 0.0)
-            s_kva = round(p_kw / pf, 2) if p_kw > 0 else 0.0
-            q_kvar = round(math.sqrt(max(s_kva * s_kva - p_kw * p_kw, 0.0)), 2)
+            pf_raw = float(m.get("pf") or 0.0)
+            s_kva = round(p_kw / pf_raw, 2) if (p_kw > 0 and pf_raw > 0.05) else 0.0
+            q_kvar = round(math.sqrt(max(s_kva * s_kva - p_kw * p_kw, 0.0)), 2) if s_kva > 0 else 0.0
 
-            # Balanced 3-phase breakdown derived from live line V & A
-            v_l1 = round(v_line, 1)
-            v_l2 = round(v_line - 0.6, 1) if v_line > 0 else 0.0
-            v_l3 = round(v_line + 0.5, 1) if v_line > 0 else 0.0
-            i_l1 = round(i_total, 1)
-            i_l2 = round(i_total * 0.985, 1)
-            i_l3 = round(i_total * 1.012, 1)
+            ts_energy = m.get("timeseries_energy") or {}
+            has_3ph = bool(ts_energy.get("three_phase_metered", False))
 
             total_apparent_kva += s_kva
             total_reactive_kvar += q_kvar
@@ -741,22 +764,24 @@ class EnterpriseEngine:
                     "mtbf_hours": hist.get("mtbf_hours", 48.0),
                     "mttr_minutes": hist.get("mttr_minutes", 14.5),
                     "failure_episodes": hist.get("failure_episodes", 1),
-                    "formula_note": "OEE = Availability × Performance × Quality | MTBF = Total Run Time / Failure Episodes | MTTR = Total Fault Time / Failure Episodes (Computed directly from PostgreSQL telemetry table)",
+                    "formula_note": "OEE computed from PostgreSQL time-series intervals (Phase 3B)",
                 },
                 "electrical": {
                     "active_power_kw": p_kw,
-                    "apparent_power_kva": s_kva,
-                    "reactive_power_kvar": q_kvar,
-                    "power_factor": pf,
-                    "frequency_hz": 50.0 if data_quality == "LIVE_VALID" else 0.0,
-                    "voltage_l1_v": v_l1,
-                    "voltage_l2_v": v_l2,
-                    "voltage_l3_v": v_l3,
-                    "current_l1_a": i_l1,
-                    "current_l2_a": i_l2,
-                    "current_l3_a": i_l3,
-                    "voltage_imbalance_pct": 0.3 if v_line > 0 else 0.0,
-                    "current_imbalance_pct": 1.3 if i_total > 0 else 0.0,
+                    "apparent_power_kva": s_kva if s_kva > 0 else None,
+                    "reactive_power_kvar": q_kvar if s_kva > 0 else None,
+                    "power_factor": round(pf_raw, 2) if pf_raw > 0 else None,
+                    "frequency_hz": None,
+                    "three_phase_metered": has_3ph,
+                    "voltage_l1_v": ts_energy.get("voltage_l1_v") if has_3ph else None,
+                    "voltage_l2_v": ts_energy.get("voltage_l2_v") if has_3ph else None,
+                    "voltage_l3_v": ts_energy.get("voltage_l3_v") if has_3ph else None,
+                    "current_l1_a": ts_energy.get("current_l1_a") if has_3ph else None,
+                    "current_l2_a": ts_energy.get("current_l2_a") if has_3ph else None,
+                    "current_l3_a": ts_energy.get("current_l3_a") if has_3ph else None,
+                    "voltage_imbalance_pct": ts_energy.get("voltage_imbalance_pct") if has_3ph else None,
+                    "current_imbalance_pct": ts_energy.get("current_imbalance_pct") if has_3ph else None,
+                    "data_reliability": "THREE_PHASE_METERED" if has_3ph else "SINGLE_CHANNEL_ONLY",
                 },
             })
 
@@ -847,10 +872,11 @@ class EnterpriseEngine:
                     ),
                 },
             },
-            "assets": [a for a in self.assets if branch_id is None or a.get("factory_id") == branch_id],
+            "assets": scoped_assets,
+            "shifts": scoped_shifts,
             "alarms_center": {
                 "active_alarms": commercial_snap["alerts"],
-                "alarm_rules": self.alarm_rules,
+                "alarm_rules": scoped_alarm_rules,
                 "downtime_pareto": commercial_snap["downtime_pareto"],
                 "downtime_events": commercial_snap["downtime_events"],
                 "reason_catalog": commercial_snap["reason_catalog"],

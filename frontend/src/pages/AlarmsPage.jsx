@@ -98,7 +98,7 @@ export function AlarmsPage({ suite, lang, activeTab, onChangeTab, onAckAlert }) 
                   : 'Read-only view — dynamic rule editing and PostgreSQL persistence are planned for the next phase.'}
               </p>
             </div>
-            <DataSourceBadge type="IN_MEMORY" lang={lang} />
+            <StatusBadge label="PostgreSQL" tone="running" />
           </div>
           <div className="sf-table-wrap">
             <table className="sf-table">

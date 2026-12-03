@@ -40,10 +40,15 @@ export function DashboardPage({
       <div className="sf-grid-4">
         <KpiCard
           label={isAr ? 'كفاءة المعدات (OEE)' : 'Overall OEE'}
-          value={`${fmt(oee.oee_estimate, 1)}%`}
+          value={oee.oee_estimate != null ? `${fmt(oee.oee_estimate, 1)}%` : '—'}
           tone="running"
-          badge={<DataSourceBadge type="DERIVED" lang={lang} customLabel={isAr ? 'لقطة لحظية' : 'Snapshot'} />}
-          sub={`A ${fmt(oee.availability_pct, 0)}% · P ${fmt(oee.performance_pct, 0)}% · Q ${fmt(oee.quality_pct, 1)}%`}
+          badge={
+            <StatusBadge
+              label={oee.oee_reliability || 'INSUFFICIENT_DATA'}
+              tone={oee.oee_reliability === 'VERIFIED_TIMESERIES' ? 'running' : oee.oee_reliability === 'PARTIAL_DATA' ? 'idle' : 'offline'}
+            />
+          }
+          sub={`A ${fmt(oee.availability_pct, 1)}% · P ${fmt(oee.performance_pct, 1)}% · Q ${fmt(oee.quality_pct, 1)}%`}
         />
         <KpiCard
           label={isAr ? 'الإنتاج الفعلي / المستهدف' : 'Actual vs Target'}

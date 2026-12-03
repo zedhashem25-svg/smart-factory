@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 export function DowntimeModal({ machine, reasonCatalog, onClose, onSubmit, lang }) {
   const isAr = lang === 'ar';
   const [reasonCode, setReasonCode] = useState('MOLD_CHANGE');
+  const [downtimeType, setDowntimeType] = useState('UNPLANNED');
   const [durationMin, setDurationMin] = useState(15);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
@@ -20,6 +21,8 @@ export function DowntimeModal({ machine, reasonCatalog, onClose, onSubmit, lang 
       await onSubmit({
         machine_id: machine.machine_id,
         reason_code: reasonCode,
+        downtime_type: downtimeType,
+        work_order_code: machine.order_code || '',
         duration_min: Number(durationMin) || 15,
         note,
       });
@@ -39,6 +42,25 @@ export function DowntimeModal({ machine, reasonCatalog, onClose, onSubmit, lang 
             : `Log Downtime — ${machine.machine_id}`}
         </h3>
         <form className="sf-form" onSubmit={handleFormSubmit}>
+          <div className="sf-grid-2">
+            <label className="sf-field">
+              <span>{isAr ? 'تصنيف التوقف' : 'Downtime Type'}</span>
+              <select value={downtimeType} onChange={(e) => setDowntimeType(e.target.value)}>
+                <option value="UNPLANNED">{isAr ? 'غير مخطط (Unplanned)' : 'Unplanned Downtime'}</option>
+                <option value="PLANNED">{isAr ? 'مخطط (Planned)' : 'Planned Downtime'}</option>
+              </select>
+            </label>
+            <label className="sf-field">
+              <span>{isAr ? 'المدة (بالدقائق)' : 'Duration (Minutes)'}</span>
+              <input
+                type="number"
+                min="1"
+                max="720"
+                value={durationMin}
+                onChange={(e) => setDurationMin(e.target.value)}
+              />
+            </label>
+          </div>
           <label className="sf-field">
             <span>{isAr ? 'سبب التوقف' : 'Downtime Reason'}</span>
             <select value={reasonCode} onChange={(e) => setReasonCode(e.target.value)}>
@@ -48,16 +70,6 @@ export function DowntimeModal({ machine, reasonCatalog, onClose, onSubmit, lang 
                 </option>
               ))}
             </select>
-          </label>
-          <label className="sf-field">
-            <span>{isAr ? 'المدة (بالدقائق)' : 'Duration (Minutes)'}</span>
-            <input
-              type="number"
-              min="1"
-              max="720"
-              value={durationMin}
-              onChange={(e) => setDurationMin(e.target.value)}
-            />
           </label>
           <label className="sf-field">
             <span>{isAr ? 'ملاحظة المشغل' : 'Operator Note'}</span>

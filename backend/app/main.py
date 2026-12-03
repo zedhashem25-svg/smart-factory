@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import urllib.request
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,10 @@ from app.auth import (
 from app.commercial import CommercialStore, calculate_factory_roi
 from app.db import DatabaseIntegrityError, DatabaseUnavailableError, db_connection, is_db_configured
 from app.enterprise import EnterpriseEngine
+from app.oee_engine import (
+    aggregate_plant_oee,
+    compute_machine_timeseries_oee_and_energy,
+)
 from app.protocols import (
     ReadOnlyProtocolViolationError,
     decode_modbus_holding_registers,
@@ -112,6 +116,14 @@ class Telemetry(BaseModel):
     voltage_v: float = Field(default=0, ge=0)
     pf: float = Field(default=0, ge=0, le=1)
     temp_c: float = 0
+    data_source: str = "stream"
+    voltage_l1_v: float | None = Field(default=None, ge=0)
+    voltage_l2_v: float | None = Field(default=None, ge=0)
+    voltage_l3_v: float | None = Field(default=None, ge=0)
+    current_l1_a: float | None = Field(default=None, ge=0)
+    current_l2_a: float | None = Field(default=None, ge=0)
+    current_l3_a: float | None = Field(default=None, ge=0)
+    energy_kwh_total: float | None = Field(default=None, ge=0)
 
 
 def compute_oee_metrics(
@@ -350,10 +362,14 @@ def db_write_raw(item: Telemetry) -> bool:
             conn.execute("""
                 INSERT INTO telemetry
                 (ts, factory_id, line_id, machine_id, state_desc, status, total_count, good_count,
-                 reject_count, cycle_time_ms, power_kw, current_a, voltage_v, pf, temp_c)
+                 reject_count, cycle_time_ms, power_kw, current_a, voltage_v, pf, temp_c, data_source,
+                 voltage_l1_v, voltage_l2_v, voltage_l3_v, current_l1_a, current_l2_a, current_l3_a, energy_kwh_total)
                 VALUES (%(ts)s, %(factory_id)s, %(line_id)s, %(machine_id)s, %(state_desc)s, %(status)s,
                         %(total_count)s, %(good_count)s, %(reject_count)s, %(cycle_time_ms)s,
-                        %(power_kw)s, %(current_a)s, %(voltage_v)s, %(pf)s, %(temp_c)s)
+                        %(power_kw)s, %(current_a)s, %(voltage_v)s, %(pf)s, %(temp_c)s, %(data_source)s,
+                        %(voltage_l1_v)s, %(voltage_l2_v)s, %(voltage_l3_v)s,
+                        %(current_l1_a)s, %(current_l2_a)s, %(current_l3_a)s, %(energy_kwh_total)s)
+                ON CONFLICT (factory_id, machine_id, ts) DO NOTHING
             """, item.model_dump())
         return True
     except Exception:
@@ -976,7 +992,59 @@ class DowntimeAnnotation(BaseModel):
     machine_id: str = Field(min_length=1, max_length=80)
     reason_code: str = Field(min_length=2, max_length=80)
     duration_min: float = Field(default=15.0, ge=1.0, le=720.0)
+    downtime_type: str = Field(default="UNPLANNED", pattern=r"^(PLANNED|UNPLANNED)$")
+    work_order_code: str = Field(default="", max_length=60)
+    event_key: str | None = Field(default=None, max_length=120)
     note: str = Field(default="", max_length=250)
+
+
+class ShiftPayload(BaseModel):
+    shift_code: str = Field(min_length=2, max_length=40)
+    name_ar: str = Field(min_length=2, max_length=120)
+    name_en: str = Field(min_length=2, max_length=120)
+    start_time_local: str = Field(pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+    end_time_local: str = Field(pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+    planned_break_min: float = Field(default=0.0, ge=0.0, le=180.0)
+    active: bool = True
+
+
+class MachineProfilePayload(BaseModel):
+    machine_id: str = Field(min_length=1, max_length=80)
+    line_id: str = Field(default="l1", max_length=40)
+    machine_name_ar: str = Field(min_length=2, max_length=160)
+    machine_name_en: str = Field(min_length=2, max_length=160)
+    manufacturer: str = Field(default="Unknown", max_length=120)
+    model: str = Field(default="Standard", max_length=120)
+    serial_number: str = Field(default="", max_length=120)
+    machine_type: str = Field(default="Industrial", max_length=120)
+    installation_date: str = Field(default="2026-01-01", max_length=40)
+    plc_vendor: str = Field(default="Standard PLC", max_length=120)
+    plc_address: str = Field(default="Not Configured", max_length=120)
+    protocol: str = Field(default="Modbus TCP Read-Only", max_length=120)
+
+
+class AssetPayload(BaseModel):
+    asset_code: str = Field(min_length=2, max_length=60)
+    machine_id: str = Field(min_length=1, max_length=80)
+    asset_name_ar: str = Field(min_length=2, max_length=180)
+    asset_name_en: str = Field(min_length=2, max_length=180)
+    category: str = Field(default="Industrial Machinery", max_length=100)
+    acquisition_date: str = Field(default="2026-01-01", max_length=40)
+    acquisition_value_egp: float = Field(default=0.0, ge=0.0)
+    warranty_until: str = Field(default="2028-01-01", max_length=40)
+    lifecycle_stage: str = Field(default="OPERATIONAL", max_length=40)
+    criticality: str = Field(default="B-HIGH", max_length=40)
+
+
+class AlarmRulePayload(BaseModel):
+    rule_id: str = Field(min_length=2, max_length=40)
+    metric_key: str = Field(min_length=2, max_length=60)
+    operator: str = Field(pattern=r"^(==|!=|>=|<=|>|<)$")
+    threshold: float
+    severity: str = Field(pattern=r"^(CRITICAL|HIGH|MEDIUM|LOW|INFO)$")
+    title_ar: str = Field(min_length=2, max_length=180)
+    title_en: str = Field(min_length=2, max_length=180)
+    enabled: bool = True
 
 
 class WorkOrderUpdatePayload(BaseModel):
@@ -1112,6 +1180,9 @@ async def annotate_downtime(
         note=payload.note,
         actor=principal.actor,
         branch_id=principal.branch_id,
+        downtime_type=payload.downtime_type,
+        work_order_code=payload.work_order_code,
+        event_key=payload.event_key,
     )
     entry = await asyncio.to_thread(
         audit.record,
@@ -1183,14 +1254,229 @@ def roi_calculator_endpoint(
     return calculate_factory_roi(**req.model_dump())
 
 
+def _compute_branch_oee_bundle(
+    branch_id: str | None,
+    *,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    window_hours: float = 8.0,
+    machine_id: str | None = None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Compute real PostgreSQL time-series OEE & energy for a branch over [window_start, window_end]."""
+    we = window_end or datetime.now(timezone.utc)
+    ws = window_start or (we - timedelta(hours=max(window_hours, 0.05)))
+    if not is_db_configured():
+        return aggregate_plant_oee([]), {}
+
+    grouped = repo.load_telemetry_window(
+        branch_id=branch_id,
+        window_start=ws,
+        window_end=we,
+        machine_id=machine_id,
+    )
+    dt_sums = repo.sum_downtime_by_machine(branch_id=branch_id, window_start=ws, window_end=we)
+    wos = repo.load_work_orders(branch_id=branch_id)
+    default_cycle = float(runtime_settings["ideal_cycle_time_ms"])
+
+    machine_ids = sorted(set(grouped.keys()) | ({machine_id} if machine_id else set()))
+    per_machine: dict[str, dict[str, Any]] = {}
+    for m_id in machine_ids:
+        wo = wos.get(m_id)
+        ideal_ms = float(wo["ideal_cycle_ms"]) if wo else default_cycle
+        dt_info = dt_sums.get(m_id, {"planned_sec": 0.0, "unplanned_sec": 0.0})
+        per_machine[m_id] = compute_machine_timeseries_oee_and_energy(
+            grouped.get(m_id, []),
+            window_start=ws,
+            window_end=we,
+            ideal_cycle_time_ms=ideal_ms,
+            planned_downtime_sec=dt_info["planned_sec"],
+            unplanned_annotated_sec=dt_info["unplanned_sec"],
+        )
+
+    plant = aggregate_plant_oee(list(per_machine.values()))
+    plant["window_start"] = ws.isoformat()
+    plant["window_end"] = we.isoformat()
+    return plant, per_machine
+
+
+@app.get("/api/v1/oee/report")
+def oee_report_endpoint(
+    window_hours: float = 8.0,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    machine_id: str | None = None,
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
+    eff_branch = principal.effective_branch()
+    plant, per_machine = _compute_branch_oee_bundle(
+        eff_branch,
+        window_start=window_start,
+        window_end=window_end,
+        window_hours=window_hours,
+        machine_id=machine_id,
+    )
+    return {
+        "branch_id": eff_branch or "all",
+        "plant": plant,
+        "machines": per_machine,
+    }
+
+
+@app.get("/api/v1/shifts")
+def list_shifts_endpoint(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
+    return {"shifts": repo.load_shifts(branch_id=principal.effective_branch())}
+
+
+@app.post("/api/v1/shifts", status_code=201)
+async def upsert_shift_endpoint(
+    payload: ShiftPayload,
+    principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
+) -> dict[str, Any]:
+    saved = repo.upsert_shift(payload.model_dump(), branch_id=principal.branch_id)
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="shift:configure",
+        resource=f"shifts/{saved['shift_code']}",
+        outcome="ALLOWED",
+        detail=f"Configured shift {saved['shift_code']} ({saved['start_time_local']} - {saved['end_time_local']})",
+        branch_id=principal.branch_id,
+    )
+    return {"saved": True, "shift": saved}
+
+
+@app.get("/api/v1/machine-profiles")
+def list_machine_profiles_endpoint(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
+    return {"profiles": list(repo.load_machine_profiles(branch_id=principal.effective_branch()).values())}
+
+
+@app.post("/api/v1/machine-profiles", status_code=201)
+async def upsert_machine_profile_endpoint(
+    payload: MachineProfilePayload,
+    principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
+) -> dict[str, Any]:
+    saved = repo.upsert_machine_profile(payload.model_dump(), branch_id=principal.branch_id)
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="machine_profile:configure",
+        resource=f"machine_profiles/{saved['machine_id']}",
+        outcome="ALLOWED",
+        detail=f"Saved read-only machine profile for {saved['machine_id']}",
+        branch_id=principal.branch_id,
+    )
+    return {"saved": True, "profile": saved}
+
+
+@app.get("/api/v1/assets")
+def list_assets_endpoint(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
+    return {"assets": repo.load_assets(branch_id=principal.effective_branch())}
+
+
+@app.post("/api/v1/assets", status_code=201)
+async def upsert_asset_endpoint(
+    payload: AssetPayload,
+    principal: Principal = Depends(require_permission("maintenance:log", auth_store, audit)),
+) -> dict[str, Any]:
+    saved = repo.upsert_asset(payload.model_dump(), branch_id=principal.branch_id)
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="asset:configure",
+        resource=f"assets/{saved['asset_code']}",
+        outcome="ALLOWED",
+        detail=f"Saved asset {saved['asset_code']} ({saved['machine_id']})",
+        branch_id=principal.branch_id,
+    )
+    return {"saved": True, "asset": saved}
+
+
+@app.delete("/api/v1/assets/{asset_code}")
+async def delete_asset_endpoint(
+    asset_code: str,
+    principal: Principal = Depends(require_permission("maintenance:log", auth_store, audit)),
+) -> dict[str, Any]:
+    deleted = repo.delete_asset(asset_code, branch_id=principal.branch_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Asset not found in your branch.")
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="asset:delete",
+        resource=f"assets/{asset_code}",
+        outcome="ALLOWED",
+        detail=f"Deleted asset {asset_code}",
+        branch_id=principal.branch_id,
+    )
+    return {"deleted": True, "asset_code": asset_code}
+
+
+@app.get("/api/v1/alarm-rules")
+def list_alarm_rules_endpoint(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
+    return {"alarm_rules": repo.load_alarm_rules(branch_id=principal.effective_branch())}
+
+
+@app.post("/api/v1/alarm-rules", status_code=201)
+async def upsert_alarm_rule_endpoint(
+    payload: AlarmRulePayload,
+    principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
+) -> dict[str, Any]:
+    saved = repo.upsert_alarm_rule(payload.model_dump(), branch_id=principal.branch_id)
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="alarm_rule:configure",
+        resource=f"alarm_rules/{saved['rule_id']}",
+        outcome="ALLOWED",
+        detail=f"Saved alarm rule {saved['rule_id']} ({saved['metric_key']} {saved['operator']} {saved['threshold']})",
+        branch_id=principal.branch_id,
+    )
+    return {"saved": True, "alarm_rule": saved}
+
+
+@app.delete("/api/v1/alarm-rules/{rule_id}")
+async def delete_alarm_rule_endpoint(
+    rule_id: str,
+    principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
+) -> dict[str, Any]:
+    deleted = repo.delete_alarm_rule(rule_id, branch_id=principal.branch_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Alarm rule not found in your branch.")
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="alarm_rule:delete",
+        resource=f"alarm_rules/{rule_id}",
+        outcome="ALLOWED",
+        detail=f"Deleted alarm rule {rule_id}",
+        branch_id=principal.branch_id,
+    )
+    return {"deleted": True, "rule_id": rule_id}
+
+
 @app.get("/api/v1/dashboard/commercial")
 def commercial_dashboard_endpoint(
     principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
 ) -> dict[str, Any]:
     eff_branch = principal.effective_branch()
     items = _scoped_latest_items(eff_branch)
-    oee_summary = _build_summary(items)
-    return commercial.build_commercial_snapshot(items, oee_summary, branch_id=eff_branch)
+    plant_oee, per_machine = _compute_branch_oee_bundle(eff_branch)
+    oee_summary = _build_summary(items, plant_oee=plant_oee)
+    return commercial.build_commercial_snapshot(items, oee_summary, branch_id=eff_branch, timeseries_reports=per_machine)
 
 
 class CmmsCreatePayload(BaseModel):
@@ -1236,8 +1522,9 @@ def enterprise_suite_endpoint(
 ) -> dict[str, Any]:
     eff_branch = principal.effective_branch()
     items = _scoped_latest_items(eff_branch)
-    oee_summary = _build_summary(items)
-    comm_snap = commercial.build_commercial_snapshot(items, oee_summary, branch_id=eff_branch)
+    plant_oee, per_machine = _compute_branch_oee_bundle(eff_branch)
+    oee_summary = _build_summary(items, plant_oee=plant_oee)
+    comm_snap = commercial.build_commercial_snapshot(items, oee_summary, branch_id=eff_branch, timeseries_reports=per_machine)
     # Audit logs are strictly gated by audit:read AND scoped to user's branch
     recent_audit = audit.recent(25, branch_id=eff_branch) if principal.has_permission("audit:read") else []
     health_snap = {**health(), "rbac_roles": sorted(ROLE_PERMISSIONS.keys())}
@@ -1426,7 +1713,11 @@ def machines(
     return [item.model_dump(mode="json") for item in sorted(items, key=lambda x: x.machine_id)]
 
 
-def _build_summary(items: list[Telemetry] | None = None) -> dict[str, Any]:
+def _build_summary(
+    items: list[Telemetry] | None = None,
+    *,
+    plant_oee: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if items is None:
         apply_stale_watchdog()
         items = list(latest.values())
@@ -1438,7 +1729,21 @@ def _build_summary(items: list[Telemetry] | None = None) -> dict[str, Any]:
     total = sum(item.total_count for item in items)
     good = sum(item.good_count for item in items)
     rejects = sum(item.reject_count for item in items)
-    oee_metrics = compute_oee_metrics(items)
+    if plant_oee is not None:
+        avail_pct = plant_oee["availability_pct"]
+        perf_pct = plant_oee["performance_pct"]
+        qual_pct = plant_oee["quality_pct"]
+        oee_pct = plant_oee["oee_pct"]
+        reliability = plant_oee["data_reliability"]
+        breakdown = plant_oee.get("audit_breakdown")
+    else:
+        oee_metrics = compute_oee_metrics(items)
+        avail_pct = oee_metrics["availability_pct"]
+        perf_pct = oee_metrics["performance_pct"]
+        qual_pct = oee_metrics["quality_pct"]
+        oee_pct = oee_metrics["oee_pct"]
+        reliability = "SNAPSHOT_FALLBACK"
+        breakdown = None
     return {
         "machines": len(items),
         "running": running,
@@ -1449,11 +1754,13 @@ def _build_summary(items: list[Telemetry] | None = None) -> dict[str, Any]:
         "total_count": total,
         "good_count": good,
         "reject_count": rejects,
-        "availability_pct": oee_metrics["availability_pct"],
-        "performance_pct": oee_metrics["performance_pct"],
-        "quality_pct": oee_metrics["quality_pct"],
-        "oee_estimate": oee_metrics["oee_pct"],
-        "ideal_cycle_time_ms": oee_metrics["ideal_cycle_time_ms"],
+        "availability_pct": avail_pct,
+        "performance_pct": perf_pct,
+        "quality_pct": qual_pct,
+        "oee_estimate": oee_pct,
+        "oee_reliability": reliability,
+        "oee_breakdown": breakdown,
+        "ideal_cycle_time_ms": runtime_settings["ideal_cycle_time_ms"],
         "samples": sum(counts.values()),
         "spool_pending": spool.count()["total"],
     }
@@ -1463,7 +1770,9 @@ def _build_summary(items: list[Telemetry] | None = None) -> dict[str, Any]:
 def summary(
     principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
 ) -> dict[str, Any]:
-    return _build_summary(_scoped_latest_items(principal.effective_branch()))
+    eff_branch = principal.effective_branch()
+    plant_oee, _ = _compute_branch_oee_bundle(eff_branch)
+    return _build_summary(_scoped_latest_items(eff_branch), plant_oee=plant_oee)
 
 
 @app.websocket("/ws")
