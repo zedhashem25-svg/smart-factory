@@ -15,7 +15,9 @@ target_metadata = None
 
 
 def get_url() -> str:
-    url = os.getenv("DATABASE_URL", "postgresql://smartfactor:change-me-lab@postgres:5432/smartfactor")
+    url = os.getenv("DATABASE_URL", "").strip()
+    if not url:
+        raise RuntimeError("DATABASE_URL environment variable must be set for Alembic migrations.")
     if url.startswith("postgresql://"):
         return url.replace("postgresql://", "postgresql+psycopg://", 1)
     return url

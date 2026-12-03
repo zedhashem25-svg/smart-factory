@@ -11,11 +11,12 @@ import { ControlCenterPage } from './pages/ControlCenterPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { EnergyPage } from './pages/EnergyPage';
 import { IntegrationsPage } from './pages/IntegrationsPage';
+import { LoginPage } from './pages/LoginPage';
 import { MachinesPage } from './pages/MachinesPage';
 import { MaintenanceAssetsPage } from './pages/MaintenanceAssetsPage';
 import { ProductionOeePage } from './pages/ProductionOeePage';
 import { ReportsPage } from './pages/ReportsPage';
-import { api, getWsUrl } from './services/api';
+import { ApiError, api, getWsUrl } from './services/api';
 
 const VALID_PAGES = new Set(ALL_NAV_ITEMS.map((i) => i.id));
 
@@ -43,6 +44,12 @@ export default function App() {
   const [lang, setLang] = useState('ar');
   const [theme, setTheme] = useState('dark');
   const [clockNow, setClockNow] = useState(() => new Date());
+
+  // Auth session state (Phase 3A)
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authInitialized, setAuthInitialized] = useState(true);
+  const [authBranchId, setAuthBranchId] = useState('f1');
+  const [currentUser, setCurrentUser] = useState(null);
 
   // Live backend state
   const [suite, setSuite] = useState(null);
@@ -109,7 +116,59 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
+  // Check authentication status & active session on load
+  const checkAuthSession = useCallback(async () => {
+    setAuthChecking(true);
+    try {
+      const status = await api.getAuthStatus();
+      setAuthInitialized(Boolean(status?.initialized));
+      if (status?.branch_id) setAuthBranchId(status.branch_id);
+      if (status?.initialized) {
+        try {
+          const me = await api.getMe();
+          setCurrentUser(me?.user || null);
+        } catch {
+          setCurrentUser(null);
+        }
+      } else {
+        setCurrentUser(null);
+      }
+    } catch {
+      setCurrentUser(null);
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    checkAuthSession();
+  }, [checkAuthSession]);
+
+  const handleLogin = async (payload) => {
+    const res = await api.login(payload);
+    setCurrentUser(res.user);
+    setAuthInitialized(true);
+  };
+
+  const handleBootstrap = async (payload) => {
+    const res = await api.bootstrapAdmin(payload);
+    setCurrentUser(res.user);
+    setAuthInitialized(true);
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // clear local state even if session already expired
+    }
+    setCurrentUser(null);
+    setSuite(null);
+    setWsConnected(false);
+  };
+
   const fetchSuite = useCallback(async ({ force = false } = {}) => {
+    if (!currentUser) return;
     const now = Date.now();
     // Throttle rapid WS bursts to at most 1 request every 2.5s unless forced
     if (!force && now - lastFetchRef.current < 2500) return;
@@ -119,37 +178,45 @@ export default function App() {
       setSuite(data);
       setLoadError('');
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setCurrentUser(null);
+        setSuite(null);
+        return;
+      }
       setLoadError(err?.message || 'Failed to reach backend API');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [currentUser]);
 
   const fetchRoi = useCallback(async (inputs) => {
+    if (!currentUser) return;
     try {
       const result = await api.calculateRoi(inputs);
       setRoiResult(result);
     } catch {
       // ROI errors are non-blocking
     }
-  }, []);
+  }, [currentUser]);
 
-  // Visibility-aware polling + clock
+  // Visibility-aware polling + clock (active only when authenticated)
   useEffect(() => {
+    const clk = setInterval(() => setClockNow(new Date()), 1000);
+    if (!currentUser) return () => clearInterval(clk);
     fetchSuite({ force: true });
     fetchRoi(roiInputs);
     const poll = setInterval(() => {
       if (!document.hidden) fetchSuite();
     }, 5000);
-    const clk = setInterval(() => setClockNow(new Date()), 1000);
     return () => {
       clearInterval(poll);
       clearInterval(clk);
     };
-  }, [fetchSuite, fetchRoi]);
+  }, [currentUser, fetchSuite, fetchRoi]);
 
-  // Throttled WebSocket connection (eliminates WS query storm)
+  // Throttled WebSocket connection (authenticated via HttpOnly session cookie)
   useEffect(() => {
+    if (!currentUser) return undefined;
     let socket;
     try {
       socket = new WebSocket(getWsUrl());
@@ -172,7 +239,7 @@ export default function App() {
     return () => {
       if (socket) socket.close();
     };
-  }, [fetchSuite]);
+  }, [currentUser, fetchSuite]);
 
   // Action handlers
   const handleAckAlert = async (alertId) => {
@@ -279,6 +346,29 @@ export default function App() {
   const plcLiveCount = useMemo(() => machines.filter((m) => m.data_quality === 'LIVE_VALID').length, [machines]);
   const currentNav = findNavItem(activePage);
 
+  if (authChecking) {
+    return (
+      <div className={`sf-login-shell theme-${theme}`} dir={isAr ? 'rtl' : 'ltr'}>
+        <EmptyState message={isAr ? 'جاري التحقق من جلسة المستخدم...' : 'Verifying active session...'} />
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <LoginPage
+        initialized={authInitialized}
+        branchId={authBranchId}
+        lang={lang}
+        theme={theme}
+        onToggleLang={() => setLang(isAr ? 'en' : 'ar')}
+        onToggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+        onLogin={handleLogin}
+        onBootstrap={handleBootstrap}
+      />
+    );
+  }
+
   return (
     <div
       className={`sf-shell theme-${theme} ${sidebarCollapsed ? 'is-collapsed' : ''}`}
@@ -308,6 +398,8 @@ export default function App() {
         <Topbar
           activeBranch={activeBranch}
           onOpenBranchesAdmin={() => navigate('admin', 'branches')}
+          currentUser={currentUser}
+          onLogout={handleLogout}
           health={suite?.health}
           wsConnected={wsConnected}
           plcLiveCount={plcLiveCount}
@@ -457,9 +549,11 @@ export default function App() {
               {activePage === 'admin' && (
                 <AdminSettingsPage
                   suite={suite}
+                  currentUser={currentUser}
                   lang={lang}
                   activeTab={activeTab}
                   onChangeTab={(t) => navigate('admin', t)}
+                  onNotify={notify}
                 />
               )}
             </>

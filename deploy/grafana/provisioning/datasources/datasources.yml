@@ -13,9 +13,9 @@ datasources:
     type: postgres
     uid: postgres-telemetry
     url: postgres:5432
-    user: smartfactor
+    user: ${POSTGRES_USER}
     secureJsonData:
-      password: change-me-lab
+      password: ${POSTGRES_PASSWORD}
     jsonData:
       database: smartfactor
       sslmode: disable

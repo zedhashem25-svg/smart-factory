@@ -1,6 +1,8 @@
 export function Topbar({
   activeBranch,
   onOpenBranchesAdmin,
+  currentUser,
+  onLogout,
   health,
   wsConnected,
   plcLiveCount,
@@ -84,6 +86,18 @@ export function Topbar({
         <button type="button" className="sf-icon-btn" onClick={onToggleTheme}>
           {theme === 'dark' ? '☀️' : '🌙'}
         </button>
+
+        {currentUser && (
+          <div className="sf-user-chip">
+            <div style={{ lineHeight: 1.2 }}>
+              <strong style={{ display: 'block', fontSize: 12 }}>{currentUser.username}</strong>
+              <span className="txt-muted" style={{ fontSize: 10.5 }}>{currentUser.role}</span>
+            </div>
+            <button type="button" className="sf-icon-btn" onClick={onLogout} title={isAr ? 'تسجيل الخروج' : 'Sign Out'}>
+              {isAr ? 'خروج' : 'Logout'}
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

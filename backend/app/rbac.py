@@ -1,11 +1,11 @@
-"""Role-Based Access Control (RBAC) and Audit Logging for MINJ Stack.
+"""Role-Based Access Control (RBAC), CSRF guard, and Persistent Audit Trail.
 
-Roles (per doc 08_SECURITY_AND_RELIABILITY_PLAN.md):
-- operator: View live dashboards and machine telemetry; cannot modify targets or view audit logs.
-- maintenance_tech: View machines/faults and log maintenance notes; cannot modify OEE targets or view audit logs.
-- production_eng: View OEE/lines, decode protocol frames, and update ideal cycle time / shift targets.
-- plant_manager: View all plant KPIs, OEE, and audit summaries.
-- system_admin: Full administrative access including audit logs, system health, and spool flush.
+Phase 3A Security Hardening:
+- Zero hardcoded API keys or default passwords.
+- Strict Deny-by-Default: every protected route requires a valid DB-backed session
+  (HttpOnly `sf_session` cookie or `Authorization: Bearer <token>`) and an explicit permission.
+- Cookie-authenticated state-changing requests (POST/PUT/PATCH/DELETE) require
+  `X-Requested-With: SmartFactory` header as a CSRF barrier.
 """
 from __future__ import annotations
 
@@ -16,34 +16,36 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Header, HTTPException, Request
+from fastapi import Cookie, Header, HTTPException, Request
 
-try:
-    import psycopg
-    from psycopg.rows import dict_row
-except ImportError:  # pragma: no cover
-    psycopg = None
-    dict_row = None
+from app.auth import AuthStore, AuthenticatedUser, LOCAL_BRANCH_ID, SESSION_COOKIE_NAME
+from app.db import db_connection, is_db_configured
 
 ROLE_PERMISSIONS: dict[str, set[str]] = {
     "operator": {
         "telemetry:read",
         "downtime:annotate",
+        "alerts:ack",
     },
     "maintenance_tech": {
         "telemetry:read",
         "maintenance:log",
         "protocol:decode",
+        "alerts:ack",
     },
     "production_eng": {
         "telemetry:read",
         "protocol:decode",
         "oee:configure",
         "telemetry:ingest",
+        "downtime:annotate",
+        "alerts:ack",
+        "erp:manage",
     },
     "plant_manager": {
         "telemetry:read",
         "audit:read",
+        "alerts:ack",
     },
     "system_admin": {
         "telemetry:read",
@@ -52,37 +54,36 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "oee:configure",
         "maintenance:log",
         "downtime:annotate",
+        "alerts:ack",
+        "erp:manage",
         "audit:read",
         "spool:manage",
+        "user:manage",
     },
 }
+
+VALID_ROLES = frozenset(ROLE_PERMISSIONS.keys())
+MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 @dataclass(frozen=True)
 class Principal:
     actor: str
     role: str
+    user_id: int | None = None
+    full_name: str = ""
+    branch_id: str = LOCAL_BRANCH_ID
+    scope: str = "branch"
+    session_id: int | None = None
 
     def has_permission(self, permission: str) -> bool:
         return permission in ROLE_PERMISSIONS.get(self.role, set())
 
 
-def _load_api_keys() -> dict[str, Principal]:
-    """Load role API keys from environment variables with lab defaults."""
-    return {
-        os.getenv("RBAC_KEY_OPERATOR", "sf-operator-lab-key"): Principal("operator-01", "operator"),
-        os.getenv("RBAC_KEY_MAINTENANCE", "sf-maint-lab-key"): Principal("maint-01", "maintenance_tech"),
-        os.getenv("RBAC_KEY_ENGINEER", "sf-eng-lab-key"): Principal("eng-01", "production_eng"),
-        os.getenv("RBAC_KEY_MANAGER", "sf-mgr-lab-key"): Principal("manager-01", "plant_manager"),
-        os.getenv("RBAC_KEY_ADMIN", "sf-admin-lab-key"): Principal("admin-01", "system_admin"),
-    }
-
-
 class AuditTrail:
-    """Persistent PostgreSQL + in-memory ring buffer audit log."""
+    """Persistent PostgreSQL + bounded in-memory fallback audit log."""
 
-    def __init__(self, database_url: str, max_memory_entries: int = 200) -> None:
-        self.database_url = database_url
+    def __init__(self, max_memory_entries: int = 200) -> None:
         self._memory: deque[dict[str, Any]] = deque(maxlen=max_memory_entries)
 
     def record(
@@ -94,6 +95,7 @@ class AuditTrail:
         resource: str,
         outcome: str,
         detail: str = "",
+        branch_id: str = LOCAL_BRANCH_ID,
     ) -> dict[str, Any]:
         ts = datetime.now(timezone.utc)
         entry = {
@@ -104,31 +106,31 @@ class AuditTrail:
             "resource": resource,
             "outcome": outcome,
             "detail": detail,
+            "branch_id": branch_id,
         }
         self._memory.appendleft(entry)
-        if psycopg is not None:
+        if is_db_configured():
             try:
-                with psycopg.connect(self.database_url, connect_timeout=2) as conn:
+                with db_connection(timeout=2, as_dict=False) as conn:
                     conn.execute(
                         """
-                        INSERT INTO audit_logs (ts, actor, role, action, resource, outcome, detail)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        INSERT INTO audit_logs (ts, actor, role, action, resource, outcome, detail, branch_id)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                         """,
-                        (ts, actor, role, action, resource, outcome, detail),
+                        (ts, actor, role, action, resource, outcome, detail, branch_id),
                     )
-                    conn.commit()
             except Exception:
                 pass
         return entry
 
     def recent(self, limit: int = 50) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 200))
-        if psycopg is not None and dict_row is not None:
+        if is_db_configured():
             try:
-                with psycopg.connect(self.database_url, connect_timeout=2, row_factory=dict_row) as conn:
+                with db_connection(timeout=2, as_dict=True) as conn:
                     rows = conn.execute(
                         """
-                        SELECT ts, actor, role, action, resource, outcome, detail
+                        SELECT ts, actor, role, action, resource, outcome, detail, branch_id
                         FROM audit_logs
                         ORDER BY ts DESC, id DESC
                         LIMIT %s
@@ -148,39 +150,93 @@ class AuditTrail:
         return list(self._memory)[:limit]
 
 
-def resolve_principal(x_api_key: str | None) -> Principal | None:
-    if not x_api_key:
-        return None
-    key_map = _load_api_keys()
-    for candidate_key, principal in key_map.items():
-        if hmac.compare_digest(x_api_key.strip(), candidate_key):
-            return principal
-    return None
+def extract_session_token(
+    authorization: str | None,
+    cookie_token: str | None,
+) -> tuple[str | None, bool]:
+    """Return (raw_token, from_cookie)."""
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip(), False
+    if cookie_token:
+        return cookie_token.strip(), True
+    return None, False
 
 
-def require_permission(permission: str, audit: AuditTrail):
-    """FastAPI dependency enforcing RBAC permission and recording an audit trail entry."""
+def _to_principal(user: AuthenticatedUser) -> Principal:
+    return Principal(
+        actor=user.username,
+        role=user.role,
+        user_id=user.user_id,
+        full_name=user.full_name,
+        branch_id=user.branch_id,
+        scope=user.scope,
+        session_id=user.session_id,
+    )
+
+
+def require_authenticated(auth_store: AuthStore, audit: AuditTrail):
+    """FastAPI dependency requiring a valid authenticated session (any role)."""
 
     def _dependency(
         request: Request,
-        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        sf_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+        x_requested_with: str | None = Header(default=None, alias="X-Requested-With"),
     ) -> Principal:
         resource = f"{request.method} {request.url.path}"
-        principal = resolve_principal(x_api_key)
-        if principal is None:
+        token, from_cookie = extract_session_token(authorization, sf_session)
+        user = auth_store.resolve_session(token)
+        if user is None:
             audit.record(
                 actor="anonymous",
                 role="unauthenticated",
-                action=permission,
+                action="auth:session_required",
                 resource=resource,
                 outcome="DENIED_UNAUTHENTICATED",
-                detail="Missing or invalid X-API-Key",
+                detail="Missing, expired, or revoked session",
             )
             raise HTTPException(
                 status_code=401,
-                detail="Authentication required: provide a valid X-API-Key header.",
+                detail="Authentication required. Please sign in.",
             )
+        if from_cookie and request.method.upper() in MUTATING_METHODS:
+            if (x_requested_with or "").strip() != "SmartFactory":
+                audit.record(
+                    actor=user.username,
+                    role=user.role,
+                    action="security:csrf_check",
+                    resource=resource,
+                    outcome="DENIED_CSRF",
+                    detail="Missing X-Requested-With CSRF header on cookie-authenticated mutation",
+                    branch_id=user.branch_id,
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail="CSRF verification failed.",
+                )
+        return _to_principal(user)
+
+    return _dependency
+
+
+def require_permission(permission: str, auth_store: AuthStore, audit: AuditTrail):
+    """FastAPI dependency enforcing Deny-by-Default RBAC permission + audit logging."""
+    auth_dep = require_authenticated(auth_store, audit)
+
+    def _dependency(
+        request: Request,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        sf_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+        x_requested_with: str | None = Header(default=None, alias="X-Requested-With"),
+    ) -> Principal:
+        principal = auth_dep(
+            request=request,
+            authorization=authorization,
+            sf_session=sf_session,
+            x_requested_with=x_requested_with,
+        )
         if not principal.has_permission(permission):
+            resource = f"{request.method} {request.url.path}"
             audit.record(
                 actor=principal.actor,
                 role=principal.role,
@@ -188,11 +244,37 @@ def require_permission(permission: str, audit: AuditTrail):
                 resource=resource,
                 outcome="DENIED_FORBIDDEN",
                 detail=f"Role '{principal.role}' lacks permission '{permission}'",
+                branch_id=principal.branch_id,
             )
             raise HTTPException(
                 status_code=403,
-                detail=f"RBAC violation: role '{principal.role}' is not permitted to perform '{permission}'.",
+                detail="Forbidden: insufficient role permissions.",
             )
         return principal
+
+    return _dependency
+
+
+def require_telemetry_ingest(auth_store: AuthStore, audit: AuditTrail):
+    """Allow either dedicated X-Gateway-Key (for edge gateways) or authenticated telemetry:ingest user."""
+
+    def _dependency(
+        request: Request,
+        x_gateway_key: str | None = Header(default=None, alias="X-Gateway-Key"),
+        authorization: str | None = Header(default=None, alias="Authorization"),
+        sf_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+        x_requested_with: str | None = Header(default=None, alias="X-Requested-With"),
+    ) -> Principal:
+        expected_gw_key = os.getenv("TELEMETRY_INGEST_KEY", "").strip()
+        if expected_gw_key and x_gateway_key and hmac.compare_digest(x_gateway_key.strip(), expected_gw_key):
+            return Principal(actor="edge-gateway", role="production_eng", branch_id=LOCAL_BRANCH_ID)
+
+        perm_dep = require_permission("telemetry:ingest", auth_store, audit)
+        return perm_dep(
+            request=request,
+            authorization=authorization,
+            sf_session=sf_session,
+            x_requested_with=x_requested_with,
+        )
 
     return _dependency

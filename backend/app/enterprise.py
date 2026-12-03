@@ -514,8 +514,9 @@ DEFAULT_ALARM_RULES: list[dict[str, Any]] = [
 class EnterpriseEngine:
     """Orchestrates the 11 enterprise modules on top of live PostgreSQL + MQTTS telemetry."""
 
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, repo: Any | None = None) -> None:
         self.database_url = database_url
+        self.repo = repo
         self.cmms_orders: list[dict[str, Any]] = [dict(x) for x in DEFAULT_CMMS_WORK_ORDERS]
         self.assets: list[dict[str, Any]] = [dict(x) for x in ASSETS_REGISTRY_CATALOG]
         self.erp_connectors: list[dict[str, Any]] = [dict(x) for x in UNIVERSAL_ERP_CONNECTORS_CATALOG]
@@ -565,6 +566,40 @@ class EnterpriseEngine:
         self._next_cmms_id = 105
         self._next_cmd_id = 2
         self._next_sync_id = 3
+
+    def load_from_db(self) -> None:
+        """Hydrate persistent CMMS orders, control logs, and ERP connectors from PostgreSQL."""
+        if self.repo is None:
+            return
+        db_cmms = self.repo.load_cmms_orders()
+        if db_cmms:
+            self.cmms_orders = db_cmms
+            self._next_cmms_id = max((int(o["id"]) for o in db_cmms), default=104) + 1
+        else:
+            persisted = []
+            for order in reversed(self.cmms_orders):
+                try:
+                    persisted.insert(0, self.repo.insert_cmms_order(order))
+                except Exception:
+                    persisted.insert(0, order)
+            self.cmms_orders = persisted
+
+        db_ctrl = self.repo.load_control_logs(limit=60)
+        if db_ctrl:
+            self.control_command_logs = deque(db_ctrl, maxlen=60)
+            self._next_cmd_id = max((int(c["id"]) for c in db_ctrl), default=1) + 1
+
+        db_erps = self.repo.load_erp_connectors()
+        if db_erps:
+            by_id = {c["conn_id"]: c for c in self.erp_connectors}
+            for c in db_erps:
+                by_id[c["conn_id"]] = c
+            self.erp_connectors = list(by_id.values())
+
+        db_sync = self.repo.load_erp_sync_logs(limit=60)
+        if db_sync:
+            self.erp_sync_logs = deque(db_sync, maxlen=60)
+            self._next_sync_id = max((int(s["id"]) for s in db_sync), default=2) + 1
 
     def _query_db_history_stats(self) -> dict[str, dict[str, Any]]:
         """Query real PostgreSQL telemetry history per machine for authentic MTBF, MTTR, and runtime stats."""
@@ -980,11 +1015,28 @@ class EnterpriseEngine:
             "scheduled_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             "checklist": ["فحص العطل ميدانياً", "تطبيق إجراءات العزل LOTO", "توثيق قطع الغيار المستهلكة"],
         }
-        self._next_cmms_id += 1
+        if self.repo is not None:
+            try:
+                new_order = self.repo.insert_cmms_order(new_order)
+            except Exception:
+                pass
+        self._next_cmms_id = max(self._next_cmms_id + 1, int(new_order["id"]) + 1)
         self.cmms_orders.insert(0, new_order)
         return new_order
 
     def update_cmms_status(self, order_id: int, new_status: str) -> dict[str, Any] | None:
+        if self.repo is not None:
+            try:
+                db_updated = self.repo.update_cmms_status(order_id, new_status)
+                if db_updated is not None:
+                    for order in self.cmms_orders:
+                        if int(order["id"]) == int(order_id):
+                            order["status"] = db_updated["status"]
+                            return order
+                    self.cmms_orders.insert(0, db_updated)
+                    return db_updated
+            except Exception:
+                pass
         for order in self.cmms_orders:
             if int(order["id"]) == int(order_id):
                 order["status"] = new_status.upper()
@@ -1003,6 +1055,11 @@ class EnterpriseEngine:
                     "enabled": bool(payload.get("enabled", True)),
                     "status": "CONFIGURED_READY" if payload.get("enabled", True) else "STANDBY_READY",
                 })
+                if self.repo is not None:
+                    try:
+                        self.repo.upsert_erp_connector(conn)
+                    except Exception:
+                        pass
                 return conn
 
         new_conn = {
@@ -1026,6 +1083,11 @@ class EnterpriseEngine:
             "last_sync_result": "Connector registered cleanly without restarting core telemetry pipeline",
         }
         self.erp_connectors.append(new_conn)
+        if self.repo is not None:
+            try:
+                self.repo.upsert_erp_connector(new_conn)
+            except Exception:
+                pass
         return new_conn
 
     def trigger_erp_sync(self, conn_id: str, machines_count: int) -> dict[str, Any]:
@@ -1059,7 +1121,13 @@ class EnterpriseEngine:
             }
             target["last_sync_result"] = log_entry["detail"]
             target["status"] = "ACTIVE_SYNCED"
-        self._next_sync_id += 1
+        if self.repo is not None:
+            try:
+                self.repo.upsert_erp_connector(target)
+                log_entry = self.repo.insert_erp_sync_log(log_entry)
+            except Exception:
+                pass
+        self._next_sync_id = max(self._next_sync_id + 1, int(log_entry["id"]) + 1)
         self.erp_sync_logs.appendleft(log_entry)
         return log_entry
 
@@ -1100,6 +1168,11 @@ class EnterpriseEngine:
             "status": status,
             "interlock_check": interlock_msg,
         }
-        self._next_cmd_id += 1
+        if self.repo is not None:
+            try:
+                entry = self.repo.insert_control_log(entry)
+            except Exception:
+                pass
+        self._next_cmd_id = max(self._next_cmd_id + 1, int(entry["id"]) + 1)
         self.control_command_logs.appendleft(entry)
         return entry

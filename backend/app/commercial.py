@@ -139,7 +139,8 @@ INITIAL_DOWNTIME_EVENTS: list[dict[str, Any]] = [
 class CommercialStore:
     """Manages work orders, financial accumulators, sparklines, alerts, and downtime Pareto."""
 
-    def __init__(self) -> None:
+    def __init__(self, repo: Any | None = None) -> None:
+        self.repo = repo
         self.electricity_tariff_egp: float = 2.65  # EGP / kWh (industrial medium/high voltage tariff)
         self.shift_name_ar: str = "الوردية الأولى (صباحية 08:00 - 16:00)"
         self.shift_hours_elapsed: float = 6.5
@@ -168,6 +169,42 @@ class CommercialStore:
             "M-005": 19.8,
         }
         self.acknowledged_alerts: set[str] = set()
+
+    def load_from_db(self) -> None:
+        """Hydrate persistent work orders, downtime events, and acknowledged alerts from PostgreSQL."""
+        if self.repo is None:
+            return
+        db_wos = self.repo.load_work_orders()
+        if db_wos:
+            for m_id, wo in db_wos.items():
+                self.work_orders[m_id] = wo
+        else:
+            for wo in self.work_orders.values():
+                try:
+                    self.repo.upsert_work_order(wo)
+                except Exception:
+                    pass
+
+        db_dt = self.repo.load_downtime_events(limit=100)
+        if db_dt:
+            self.downtime_events = deque(db_dt, maxlen=100)
+            self._next_event_id = max((int(e["id"]) for e in db_dt), default=4) + 1
+
+        acked = self.repo.get_setting("acknowledged_alerts", [])
+        if isinstance(acked, list):
+            self.acknowledged_alerts = {str(a) for a in acked}
+
+    def acknowledge_alert(self, alert_id: str, *, actor: str = "system") -> None:
+        self.acknowledged_alerts.add(alert_id)
+        if self.repo is not None:
+            try:
+                self.repo.set_setting(
+                    "acknowledged_alerts",
+                    sorted(self.acknowledged_alerts),
+                    updated_by=actor,
+                )
+            except Exception:
+                pass
 
     def record_sample(self, item: Any) -> None:
         m_id = item.machine_id
@@ -227,7 +264,12 @@ class CommercialStore:
             "note": note or "تم التوثيق من شاشة صالة الإنتاج",
             "actor": actor,
         }
-        self._next_event_id += 1
+        if self.repo is not None:
+            try:
+                entry = self.repo.insert_downtime_event(entry)
+            except Exception:
+                pass
+        self._next_event_id = max(self._next_event_id + 1, int(entry["id"]) + 1)
         self.downtime_events.appendleft(entry)
         return entry
 
@@ -253,6 +295,11 @@ class CommercialStore:
             "downtime_hour_cost_egp": max(float(downtime_hour_cost_egp), 100.0),
         })
         self.work_orders[machine_id] = existing
+        if self.repo is not None:
+            try:
+                self.repo.upsert_work_order(existing)
+            except Exception:
+                pass
         return existing
 
     def build_commercial_snapshot(

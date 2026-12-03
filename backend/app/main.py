@@ -11,19 +11,37 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from app.auth import (
+    COOKIE_SECURE,
+    LOCAL_BRANCH_ID,
+    SESSION_COOKIE_NAME,
+    AuthStore,
+    login_ip_limiter,
+)
 from app.commercial import CommercialStore, calculate_factory_roi
+from app.db import db_connection, is_db_configured
 from app.enterprise import EnterpriseEngine
 from app.protocols import (
     ReadOnlyProtocolViolationError,
     decode_modbus_holding_registers,
     decode_s7_db_payload,
 )
-from app.rbac import AuditTrail, Principal, ROLE_PERMISSIONS, require_permission
+from app.rbac import (
+    AuditTrail,
+    Principal,
+    ROLE_PERMISSIONS,
+    VALID_ROLES,
+    extract_session_token,
+    require_authenticated,
+    require_permission,
+    require_telemetry_ingest,
+)
+from app.repositories import OperationalRepository
 
 try:
     import psycopg
@@ -37,7 +55,7 @@ try:
 except ImportError:  # pragma: no cover
     mqtt = None
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://smartfactor:change-me-lab@postgres:5432/smartfactor")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 MQTT_BROKER = os.getenv("MQTT_BROKER", "mosquitto")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "8883"))
 MQTT_USERNAME = os.getenv("MQTT_USERNAME", "")
@@ -50,13 +68,20 @@ FLUSH_INTERVAL_SEC = float(os.getenv("FLUSH_INTERVAL_SEC", "5"))
 IDEAL_CYCLE_TIME_MS = float(os.getenv("IDEAL_CYCLE_TIME_MS", "4000.0"))
 PLC_STALE_TIMEOUT_SEC = float(os.getenv("PLC_STALE_TIMEOUT_SEC", "15.0"))
 
-app = FastAPI(title="Smart Factor MINJ Enterprise Suite API", version="2.0.0")
+app = FastAPI(title="Smart Factory On-Premises API", version="3.0.0-phase3a")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000,https://localhost:3443").split(","),
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT"],
-    allow_headers=["*"],
+    allow_origins=[
+        o.strip()
+        for o in os.getenv(
+            "CORS_ORIGINS",
+            "http://localhost:3000,http://127.0.0.1:3000,https://localhost:3443,http://localhost:5173",
+        ).split(",")
+        if o.strip()
+    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "Authorization", "X-Requested-With", "X-Gateway-Key"],
 )
 
 
@@ -289,9 +314,11 @@ class SpoolBuffer:
 
 hub = ConnectionHub()
 spool = SpoolBuffer(BUFFER_DB_PATH)
-audit = AuditTrail(DATABASE_URL)
-commercial = CommercialStore()
-enterprise = EnterpriseEngine(DATABASE_URL)
+auth_store = AuthStore()
+repo = OperationalRepository()
+audit = AuditTrail()
+commercial = CommercialStore(repo=repo)
+enterprise = EnterpriseEngine(DATABASE_URL, repo=repo)
 runtime_settings: dict[str, float] = {
     "ideal_cycle_time_ms": IDEAL_CYCLE_TIME_MS,
     "plc_stale_timeout_sec": PLC_STALE_TIMEOUT_SEC,
@@ -305,10 +332,10 @@ flush_task: asyncio.Task | None = None
 
 
 def db_write_raw(item: Telemetry) -> bool:
-    if psycopg is None:
+    if not is_db_configured():
         return False
     try:
-        with psycopg.connect(DATABASE_URL, connect_timeout=2) as conn:
+        with db_connection(timeout=2, as_dict=False) as conn:
             conn.execute("""
                 INSERT INTO telemetry
                 (ts, factory_id, line_id, machine_id, state_desc, status, total_count, good_count,
@@ -317,7 +344,6 @@ def db_write_raw(item: Telemetry) -> bool:
                         %(total_count)s, %(good_count)s, %(reject_count)s, %(cycle_time_ms)s,
                         %(power_kw)s, %(current_a)s, %(voltage_v)s, %(pf)s, %(temp_c)s)
             """, item.model_dump())
-            conn.commit()
         return True
     except Exception:
         return False
@@ -387,10 +413,10 @@ async def spool_flush_loop() -> None:
 
 
 def load_state_from_db() -> None:
-    if psycopg is None or dict_row is None:
+    if not is_db_configured():
         return
     try:
-        with psycopg.connect(DATABASE_URL, connect_timeout=3, row_factory=dict_row) as conn:
+        with db_connection(timeout=3, as_dict=True) as conn:
             latest_rows = conn.execute("""
                 SELECT DISTINCT ON (machine_id)
                     ts, factory_id, line_id, machine_id, state_desc, status,
@@ -413,7 +439,19 @@ def load_state_from_db() -> None:
             for row in count_rows:
                 counts[str(row["machine_id"])] = int(row["cnt"])
     except Exception:
-        return
+        pass
+    commercial.load_from_db()
+    enterprise.load_from_db()
+    saved_cycle = repo.get_setting("ideal_cycle_time_ms")
+    if saved_cycle is not None:
+        try:
+            runtime_settings["ideal_cycle_time_ms"] = float(saved_cycle)
+        except (TypeError, ValueError):
+            pass
+    try:
+        auth_store.ensure_env_bootstrap_admin()
+    except Exception:
+        pass
 
 
 def mqtt_on_connect(client, _userdata, _flags, rc, _properties=None) -> None:
@@ -439,7 +477,7 @@ def mqtt_on_message(_client, _userdata, message) -> None:
                 )
             return
         item = Telemetry.model_validate(raw)
-        asyncio.run_coroutine_threadsafe(ingest(item, source="mqtt"), event_loop)
+        asyncio.run_coroutine_threadsafe(_ingest_internal(item, source="mqtt"), event_loop)
     except Exception:
         return
 
@@ -502,32 +540,355 @@ async def shutdown() -> None:
 @app.get("/health")
 def health() -> dict[str, Any]:
     db_ok = False
-    if psycopg:
+    if is_db_configured():
         try:
-            with psycopg.connect(DATABASE_URL, connect_timeout=1) as conn:
+            with db_connection(timeout=1, as_dict=False) as conn:
                 conn.execute("SELECT 1")
             db_ok = True
         except Exception:
             pass
     spool_counts = spool.count()
     return {
-        "status": "ok",
-        "service": "minj-api",
+        "status": "ok" if db_ok else "degraded",
+        "service": "smart-factory-api",
         "version": app.version,
+        "branch_id": LOCAL_BRANCH_ID,
         "database": "up" if db_ok else "degraded",
         "mqtt": mqtt_state,
         "mqtt_tls": MQTT_TLS,
         "machines": len(latest),
         "spool_pending": spool_counts["total"],
-        "spool": spool_counts,
         "safety_mode": "strict-read-only",
         "plc_watchdog_timeout_sec": runtime_settings["plc_stale_timeout_sec"],
-        "rbac_roles": sorted(ROLE_PERMISSIONS.keys()),
     }
 
 
-@app.post("/api/v1/telemetry", status_code=202)
-async def ingest(item: Telemetry, source: str = "http") -> dict[str, Any]:
+# ================= AUTHENTICATION & USER MANAGEMENT (PHASE 3A) =================
+
+class BootstrapAdminPayload(BaseModel):
+    username: str = Field(min_length=3, max_length=50, pattern=r"^[a-zA-Z0-9._-]+$")
+    full_name: str = Field(min_length=2, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginPayload(BaseModel):
+    username: str = Field(min_length=2, max_length=50)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class ChangePasswordPayload(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class CreateUserPayload(BaseModel):
+    username: str = Field(min_length=3, max_length=50, pattern=r"^[a-zA-Z0-9._-]+$")
+    full_name: str = Field(min_length=2, max_length=120)
+    role: str
+    password: str = Field(min_length=8, max_length=128)
+    branch_id: str = Field(default=LOCAL_BRANCH_ID, min_length=1, max_length=40)
+    scope: str = Field(default="branch", pattern=r"^(branch|global)$")
+
+
+class UpdateUserPayload(BaseModel):
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    role: str | None = None
+    is_active: bool | None = None
+    branch_id: str | None = Field(default=None, min_length=1, max_length=40)
+    scope: str | None = Field(default=None, pattern=r"^(branch|global)$")
+    new_password: str | None = Field(default=None, min_length=8, max_length=128)
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=COOKIE_SECURE,
+        path="/",
+    )
+
+
+@app.get("/api/v1/auth/status")
+def auth_status() -> dict[str, Any]:
+    return {
+        "initialized": auth_store.has_any_users(),
+        "branch_id": LOCAL_BRANCH_ID,
+    }
+
+
+@app.post("/api/v1/auth/bootstrap", status_code=201)
+def auth_bootstrap(payload: BootstrapAdminPayload, request: Request) -> JSONResponse:
+    if auth_store.has_any_users():
+        raise HTTPException(status_code=409, detail="System already initialized.")
+    try:
+        auth_store.create_user(
+            username=payload.username,
+            full_name=payload.full_name,
+            role="system_admin",
+            password=payload.password,
+            branch_id=LOCAL_BRANCH_ID,
+            scope="branch",
+            is_active=True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Unable to initialize admin account.") from exc
+
+    ip = request.client.host if request.client else ""
+    ua = request.headers.get("user-agent", "")
+    token, user, expires_at = auth_store.authenticate_and_create_session(
+        username=payload.username,
+        password=payload.password,
+        ip_address=ip,
+        user_agent=ua,
+    )
+    audit.record(
+        actor=user.username,
+        role=user.role,
+        action="auth:bootstrap",
+        resource="users",
+        outcome="ALLOWED",
+        detail="Initial system_admin account created",
+        branch_id=user.branch_id,
+    )
+    resp = JSONResponse(
+        status_code=201,
+        content={
+            "initialized": True,
+            "token": token,
+            "expires_at": expires_at.isoformat(),
+            "user": {
+                "id": user.user_id,
+                "username": user.username,
+                "full_name": user.full_name,
+                "role": user.role,
+                "branch_id": user.branch_id,
+                "scope": user.scope,
+                "permissions": sorted(ROLE_PERMISSIONS.get(user.role, set())),
+            },
+        },
+    )
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.post("/api/v1/auth/login")
+def auth_login(payload: LoginPayload, request: Request) -> JSONResponse:
+    ip = request.client.host if request.client else "unknown"
+    ua = request.headers.get("user-agent", "")
+    if login_ip_limiter.is_limited(ip):
+        audit.record(
+            actor=payload.username.strip().lower(),
+            role="unauthenticated",
+            action="auth:login",
+            resource="POST /api/v1/auth/login",
+            outcome="DENIED_RATE_LIMITED",
+            detail=f"IP rate limit exceeded ({ip})",
+        )
+        raise HTTPException(status_code=429, detail="Too many failed login attempts. Try again later.")
+
+    try:
+        token, user, expires_at = auth_store.authenticate_and_create_session(
+            username=payload.username,
+            password=payload.password,
+            ip_address=ip,
+            user_agent=ua,
+        )
+    except PermissionError as exc:
+        code = str(exc)
+        login_ip_limiter.record_failure(ip)
+        audit.record(
+            actor=payload.username.strip().lower(),
+            role="unauthenticated",
+            action="auth:login",
+            resource="POST /api/v1/auth/login",
+            outcome=f"DENIED_{code}",
+            detail=f"Failed login from {ip}",
+        )
+        if code == "ACCOUNT_LOCKED":
+            raise HTTPException(status_code=429, detail="Account temporarily locked due to repeated failed attempts.") from exc
+        if code == "ACCOUNT_DISABLED":
+            raise HTTPException(status_code=403, detail="Account is disabled. Contact system administrator.") from exc
+        raise HTTPException(status_code=401, detail="Invalid username or password.") from exc
+
+    login_ip_limiter.clear(ip)
+    audit.record(
+        actor=user.username,
+        role=user.role,
+        action="auth:login",
+        resource="POST /api/v1/auth/login",
+        outcome="ALLOWED",
+        detail=f"Session created from {ip}",
+        branch_id=user.branch_id,
+    )
+    resp = JSONResponse(
+        content={
+            "authenticated": True,
+            "token": token,
+            "expires_at": expires_at.isoformat(),
+            "user": {
+                "id": user.user_id,
+                "username": user.username,
+                "full_name": user.full_name,
+                "role": user.role,
+                "branch_id": user.branch_id,
+                "scope": user.scope,
+                "permissions": sorted(ROLE_PERMISSIONS.get(user.role, set())),
+            },
+        }
+    )
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.post("/api/v1/auth/logout")
+def auth_logout(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    sf_session: str | None = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+    principal: Principal = Depends(require_authenticated(auth_store, audit)),
+) -> JSONResponse:
+    token, _ = extract_session_token(authorization, sf_session)
+    auth_store.revoke_session(token)
+    audit.record(
+        actor=principal.actor,
+        role=principal.role,
+        action="auth:logout",
+        resource="POST /api/v1/auth/logout",
+        outcome="ALLOWED",
+        detail="Session revoked",
+        branch_id=principal.branch_id,
+    )
+    resp = JSONResponse(content={"logged_out": True})
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/api/v1/auth/me")
+def auth_me(principal: Principal = Depends(require_authenticated(auth_store, audit))) -> dict[str, Any]:
+    return {
+        "user": {
+            "id": principal.user_id,
+            "username": principal.actor,
+            "full_name": principal.full_name,
+            "role": principal.role,
+            "branch_id": principal.branch_id,
+            "scope": principal.scope,
+            "permissions": sorted(ROLE_PERMISSIONS.get(principal.role, set())),
+        }
+    }
+
+
+@app.post("/api/v1/auth/change-password")
+def auth_change_password(
+    payload: ChangePasswordPayload,
+    principal: Principal = Depends(require_authenticated(auth_store, audit)),
+) -> dict[str, Any]:
+    if principal.user_id is None:
+        raise HTTPException(status_code=400, detail="Invalid user session.")
+    try:
+        auth_store.change_own_password(
+            user_id=principal.user_id,
+            current_password=payload.current_password,
+            new_password=payload.new_password,
+            keep_session_id=principal.session_id,
+        )
+    except PermissionError as exc:
+        audit.record(
+            actor=principal.actor,
+            role=principal.role,
+            action="auth:change_password",
+            resource=f"users/{principal.user_id}",
+            outcome="DENIED_INVALID_CURRENT_PASSWORD",
+            detail="Current password mismatch",
+            branch_id=principal.branch_id,
+        )
+        raise HTTPException(status_code=400, detail="Current password is incorrect.") from exc
+
+    audit.record(
+        actor=principal.actor,
+        role=principal.role,
+        action="auth:change_password",
+        resource=f"users/{principal.user_id}",
+        outcome="ALLOWED",
+        detail="Password updated and other active sessions revoked",
+        branch_id=principal.branch_id,
+    )
+    return {"updated": True}
+
+
+@app.get("/api/v1/users")
+def list_users_endpoint(
+    principal: Principal = Depends(require_permission("user:manage", auth_store, audit)),
+) -> dict[str, Any]:
+    return {"users": auth_store.list_users(), "roles": sorted(VALID_ROLES)}
+
+
+@app.post("/api/v1/users", status_code=201)
+def create_user_endpoint(
+    payload: CreateUserPayload,
+    principal: Principal = Depends(require_permission("user:manage", auth_store, audit)),
+) -> dict[str, Any]:
+    if payload.role not in VALID_ROLES:
+        raise HTTPException(status_code=400, detail=f"Invalid role. Allowed: {sorted(VALID_ROLES)}")
+    try:
+        created = auth_store.create_user(
+            username=payload.username,
+            full_name=payload.full_name,
+            role=payload.role,
+            password=payload.password,
+            branch_id=payload.branch_id,
+            scope=payload.scope,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail="Username already exists or invalid branch.") from exc
+
+    audit.record(
+        actor=principal.actor,
+        role=principal.role,
+        action="user:create",
+        resource=f"users/{created['username']}",
+        outcome="ALLOWED",
+        detail=f"Created user '{created['username']}' with role '{created['role']}'",
+        branch_id=principal.branch_id,
+    )
+    return {"created": True, "user": created}
+
+
+@app.patch("/api/v1/users/{user_id}")
+def update_user_endpoint(
+    user_id: int,
+    payload: UpdateUserPayload,
+    principal: Principal = Depends(require_permission("user:manage", auth_store, audit)),
+) -> dict[str, Any]:
+    if payload.role is not None and payload.role not in VALID_ROLES:
+        raise HTTPException(status_code=400, detail=f"Invalid role. Allowed: {sorted(VALID_ROLES)}")
+    if principal.user_id == user_id and payload.is_active is False:
+        raise HTTPException(status_code=400, detail="Cannot deactivate your own active admin account.")
+    updated = auth_store.update_user(
+        user_id,
+        full_name=payload.full_name,
+        role=payload.role,
+        is_active=payload.is_active,
+        branch_id=payload.branch_id,
+        scope=payload.scope,
+        new_password=payload.new_password,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="User not found or no changes provided.")
+    audit.record(
+        actor=principal.actor,
+        role=principal.role,
+        action="user:update",
+        resource=f"users/{updated['username']}",
+        outcome="ALLOWED",
+        detail=f"Updated role={updated['role']} active={updated['is_active']}",
+        branch_id=principal.branch_id,
+    )
+    return {"updated": True, "user": updated}
+
+
+async def _ingest_internal(item: Telemetry, source: str = "mqtt") -> dict[str, Any]:
     latest[item.machine_id] = item
     counts[item.machine_id] += 1
     commercial.record_sample(item)
@@ -535,6 +896,15 @@ async def ingest(item: Telemetry, source: str = "http") -> dict[str, Any]:
     await asyncio.to_thread(vm_insert, item)
     await hub.broadcast({"type": "telemetry", "data": item.model_dump(mode="json")})
     return {"accepted": True, "source": source, "machine_id": item.machine_id, "received_at": datetime.now(timezone.utc)}
+
+
+@app.post("/api/v1/telemetry", status_code=202)
+async def ingest(
+    item: Telemetry,
+    source: str = "http",
+    principal: Principal = Depends(require_telemetry_ingest(auth_store, audit)),
+) -> dict[str, Any]:
+    return await _ingest_internal(item, source=source)
 
 
 class ModbusReadFrame(BaseModel):
@@ -591,7 +961,7 @@ class RoiCalculationRequest(BaseModel):
 async def modbus_decode_endpoint(
     frame: ModbusReadFrame,
     ingest_reading: bool = False,
-    principal: Principal = Depends(require_permission("protocol:decode", audit)),
+    principal: Principal = Depends(require_permission("protocol:decode", auth_store, audit)),
 ) -> dict[str, Any]:
     try:
         decoded = decode_modbus_holding_registers(
@@ -614,7 +984,7 @@ async def modbus_decode_endpoint(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     item = Telemetry.model_validate(decoded)
     if ingest_reading:
-        await ingest(item, source="modbus-ro")
+        await _ingest_internal(item, source="modbus-ro")
     return {"protocol": "modbus-tcp-ro", "function_code": frame.function_code, "telemetry": item.model_dump(mode="json")}
 
 
@@ -622,7 +992,7 @@ async def modbus_decode_endpoint(
 async def s7_decode_endpoint(
     frame: S7ReadFrame,
     ingest_reading: bool = False,
-    principal: Principal = Depends(require_permission("protocol:decode", audit)),
+    principal: Principal = Depends(require_permission("protocol:decode", auth_store, audit)),
 ) -> dict[str, Any]:
     try:
         decoded = decode_s7_db_payload(
@@ -646,17 +1016,24 @@ async def s7_decode_endpoint(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     item = Telemetry.model_validate(decoded)
     if ingest_reading:
-        await ingest(item, source="s7-ro")
+        await _ingest_internal(item, source="s7-ro")
     return {"protocol": "siemens-s7-ro", "db_number": frame.db_number, "telemetry": item.model_dump(mode="json")}
 
 
 @app.put("/api/v1/oee/target", status_code=200)
 async def update_oee_target(
     payload: OeeTargetUpdate,
-    principal: Principal = Depends(require_permission("oee:configure", audit)),
+    principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
 ) -> dict[str, Any]:
     old_val = runtime_settings["ideal_cycle_time_ms"]
     runtime_settings["ideal_cycle_time_ms"] = payload.ideal_cycle_time_ms
+    await asyncio.to_thread(
+        repo.set_setting,
+        "ideal_cycle_time_ms",
+        payload.ideal_cycle_time_ms,
+        updated_by=principal.actor,
+        branch_id=principal.branch_id,
+    )
     entry = await asyncio.to_thread(
         audit.record,
         actor=principal.actor,
@@ -672,7 +1049,7 @@ async def update_oee_target(
 @app.post("/api/v1/downtime/annotate", status_code=201)
 async def annotate_downtime(
     payload: DowntimeAnnotation,
-    principal: Principal = Depends(require_permission("downtime:annotate", audit)),
+    principal: Principal = Depends(require_permission("downtime:annotate", auth_store, audit)),
 ) -> dict[str, Any]:
     event_entry = commercial.add_downtime_event(
         machine_id=payload.machine_id,
@@ -697,7 +1074,7 @@ async def annotate_downtime(
 async def update_machine_work_order(
     machine_id: str,
     payload: WorkOrderUpdatePayload,
-    principal: Principal = Depends(require_permission("oee:configure", audit)),
+    principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
 ) -> dict[str, Any]:
     updated = commercial.update_work_order(
         machine_id,
@@ -721,21 +1098,39 @@ async def update_machine_work_order(
 
 
 @app.post("/api/v1/alerts/{alert_id}/ack", status_code=200)
-async def acknowledge_alert(alert_id: str) -> dict[str, Any]:
-    commercial.acknowledged_alerts.add(alert_id)
+async def acknowledge_alert(
+    alert_id: str,
+    principal: Principal = Depends(require_permission("alerts:ack", auth_store, audit)),
+) -> dict[str, Any]:
+    commercial.acknowledge_alert(alert_id, actor=principal.actor)
+    await asyncio.to_thread(
+        audit.record,
+        actor=principal.actor,
+        role=principal.role,
+        action="alerts:ack",
+        resource=f"alerts/{alert_id}",
+        outcome="ALLOWED",
+        detail=f"Acknowledged alert {alert_id}",
+        branch_id=principal.branch_id,
+    )
     return {"acknowledged": True, "alert_id": alert_id}
 
 
 @app.post("/api/v1/roi/calculate", status_code=200)
-def roi_calculator_endpoint(req: RoiCalculationRequest) -> dict[str, Any]:
+def roi_calculator_endpoint(
+    req: RoiCalculationRequest,
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
     return calculate_factory_roi(**req.model_dump())
 
 
 @app.get("/api/v1/dashboard/commercial")
-def commercial_dashboard_endpoint() -> dict[str, Any]:
+def commercial_dashboard_endpoint(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
     apply_stale_watchdog()
     items = list(latest.values())
-    oee_summary = summary()
+    oee_summary = _build_summary()
     return commercial.build_commercial_snapshot(items, oee_summary)
 
 
@@ -777,19 +1172,23 @@ class AiQueryPayload(BaseModel):
 
 
 @app.get("/api/v1/enterprise/suite")
-def enterprise_suite_endpoint() -> dict[str, Any]:
+def enterprise_suite_endpoint(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
     apply_stale_watchdog()
     items = list(latest.values())
-    oee_summary = summary()
+    oee_summary = _build_summary()
     comm_snap = commercial.build_commercial_snapshot(items, oee_summary)
-    recent_audit = audit.recent(25)
-    return enterprise.build_enterprise_payload(comm_snap, health(), recent_audit)
+    # Audit logs are strictly gated by audit:read permission (no RBAC leak!)
+    recent_audit = audit.recent(25) if principal.has_permission("audit:read") else []
+    health_snap = {**health(), "rbac_roles": sorted(ROLE_PERMISSIONS.keys())}
+    return enterprise.build_enterprise_payload(comm_snap, health_snap, recent_audit)
 
 
 @app.post("/api/v1/cmms/work-orders", status_code=201)
 async def create_cmms_work_order_endpoint(
     payload: CmmsCreatePayload,
-    principal: Principal = Depends(require_permission("maintenance:log", audit)),
+    principal: Principal = Depends(require_permission("maintenance:log", auth_store, audit)),
 ) -> dict[str, Any]:
     order = enterprise.create_cmms_order(payload.model_dump())
     await asyncio.to_thread(
@@ -808,7 +1207,7 @@ async def create_cmms_work_order_endpoint(
 async def update_cmms_work_order_status_endpoint(
     order_id: int,
     payload: CmmsStatusUpdatePayload,
-    principal: Principal = Depends(require_permission("maintenance:log", audit)),
+    principal: Principal = Depends(require_permission("maintenance:log", auth_store, audit)),
 ) -> dict[str, Any]:
     updated = enterprise.update_cmms_status(order_id, payload.status)
     if updated is None:
@@ -828,7 +1227,7 @@ async def update_cmms_work_order_status_endpoint(
 @app.post("/api/v1/integrations/erp", status_code=201)
 async def register_erp_connector_endpoint(
     payload: ErpConnectionPayload,
-    principal: Principal = Depends(require_permission("oee:configure", audit)),
+    principal: Principal = Depends(require_permission("erp:manage", auth_store, audit)),
 ) -> dict[str, Any]:
     conn = enterprise.register_or_update_erp(payload.model_dump())
     await asyncio.to_thread(
@@ -846,7 +1245,7 @@ async def register_erp_connector_endpoint(
 @app.post("/api/v1/integrations/erp/{conn_id}/sync", status_code=200)
 async def trigger_erp_sync_endpoint(
     conn_id: str,
-    principal: Principal = Depends(require_permission("oee:configure", audit)),
+    principal: Principal = Depends(require_permission("erp:manage", auth_store, audit)),
 ) -> dict[str, Any]:
     try:
         log_entry = enterprise.trigger_erp_sync(conn_id, max(len(latest), 5))
@@ -867,7 +1266,7 @@ async def trigger_erp_sync_endpoint(
 @app.post("/api/v1/control/command", status_code=200)
 async def execute_control_command_endpoint(
     payload: ControlCommandPayload,
-    principal: Principal = Depends(require_permission("oee:configure", audit)),
+    principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
 ) -> dict[str, Any]:
     result = enterprise.evaluate_control_command(
         machine_id=payload.machine_id,
@@ -890,28 +1289,33 @@ async def execute_control_command_endpoint(
 
 
 @app.post("/api/v1/ai/ask", status_code=200)
-def ask_ai_industrial_assistant_endpoint(payload: AiQueryPayload) -> dict[str, Any]:
-    suite_data = enterprise_suite_endpoint()
+def ask_ai_industrial_assistant_endpoint(
+    payload: AiQueryPayload,
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
+    suite_data = enterprise_suite_endpoint(principal=principal)
     return enterprise.answer_ai_question(payload.question, suite_data)
 
 
 @app.get("/api/v1/reports/shift.csv")
-def export_shift_csv() -> Response:
+def export_shift_csv(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> Response:
     apply_stale_watchdog()
     items = list(latest.values())
-    oee_summary = summary()
+    oee_summary = _build_summary()
     csv_data = commercial.generate_shift_csv(items, oee_summary)
     return Response(
         content=csv_data.encode("utf-8"),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="smart-factor-shift-report-ax.csv"'},
+        headers={"Content-Disposition": 'attachment; filename="smart-factory-shift-report.csv"'},
     )
 
 
 @app.get("/api/v1/audit-logs")
 async def get_audit_logs(
     limit: int = 50,
-    principal: Principal = Depends(require_permission("audit:read", audit)),
+    principal: Principal = Depends(require_permission("audit:read", auth_store, audit)),
 ) -> dict[str, Any]:
     await asyncio.to_thread(
         audit.record,
@@ -927,18 +1331,21 @@ async def get_audit_logs(
 
 
 @app.get("/api/v1/rbac/roles")
-def list_rbac_roles() -> dict[str, list[str]]:
+def list_rbac_roles(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, list[str]]:
     return {role: sorted(perms) for role, perms in ROLE_PERMISSIONS.items()}
 
 
 @app.get("/api/v1/machines")
-def machines() -> list[dict[str, Any]]:
+def machines(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> list[dict[str, Any]]:
     apply_stale_watchdog()
     return [latest[key].model_dump(mode="json") for key in sorted(latest.keys())]
 
 
-@app.get("/api/v1/summary")
-def summary() -> dict[str, Any]:
+def _build_summary() -> dict[str, Any]:
     apply_stale_watchdog()
     items = list(latest.values())
     running = sum(1 for item in items if item.state_desc.upper() == "RUNNING")
@@ -970,8 +1377,20 @@ def summary() -> dict[str, Any]:
     }
 
 
+@app.get("/api/v1/summary")
+def summary(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
+    return _build_summary()
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
+    token = websocket.cookies.get(SESSION_COOKIE_NAME) or websocket.query_params.get("token")
+    user = auth_store.resolve_session(token)
+    if user is None:
+        await websocket.close(code=4401)
+        return
     await hub.connect(websocket)
     try:
         while True:

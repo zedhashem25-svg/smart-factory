@@ -19,9 +19,9 @@ services:
     container_name: sf-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: smartfactor
-      POSTGRES_USER: smartfactor
-      POSTGRES_PASSWORD: change-me-lab
+      POSTGRES_DB: ${POSTGRES_DB:-smartfactor}
+      POSTGRES_USER: ${POSTGRES_USER:-smartfactor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     networks:
@@ -52,12 +52,15 @@ services:
     container_name: sf-backend
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://smartfactor:change-me-lab@postgres:5432/smartfactor
-      CORS_ORIGINS: http://localhost:3000,https://localhost:3443,http://localhost:5173
+      DATABASE_URL: postgresql://${POSTGRES_USER:-smartfactor}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-smartfactor}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,https://localhost:3443,http://localhost:5173}
+      LOCAL_BRANCH_ID: ${LOCAL_BRANCH_ID:-f1}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TELEMETRY_INGEST_KEY: ${TELEMETRY_INGEST_KEY:-}
       MQTT_BROKER: mosquitto
       MQTT_PORT: 8883
       MQTT_USERNAME: sf-backend
-      MQTT_PASSWORD: ${MQTT_BACKEND_PASSWORD}
+      MQTT_PASSWORD: ${MQTT_BACKEND_PASSWORD:?Set MQTT_BACKEND_PASSWORD in .env}
       MQTT_TLS: "true"
       MQTT_CA_FILE: /run/mqtt-certs/ca.crt
       VM_URL: http://victoriametrics:8428
@@ -88,8 +91,10 @@ services:
     restart: unless-stopped
     profiles: ["engineering"]
     environment:
-      GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-smartfactor-eng-lab}
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      POSTGRES_USER: ${POSTGRES_USER:-smartfactor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
