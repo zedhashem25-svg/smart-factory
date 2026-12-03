@@ -50,8 +50,52 @@ def upgrade() -> None:
         ON CONFLICT (branch_id, shift_code, start_time_local, end_time_local) DO NOTHING
     """)
 
-    # 2. Enforce chronological validity on downtime_events (ended_at > started_at when both set)
-    # First normalize any legacy corrupted row non-destructively (swap or repair only if invalid)
+    # 2. Auditable downtime integrity table (NEVER silently mutate invalid historical intervals!)
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS downtime_integrity_audit (
+            audit_id BIGSERIAL PRIMARY KEY,
+            downtime_event_id BIGINT NOT NULL,
+            branch_id TEXT NOT NULL,
+            original_started_at TIMESTAMPTZ NULL,
+            original_ended_at TIMESTAMPTZ NULL,
+            original_duration_min DOUBLE PRECISION NULL,
+            corrected_started_at TIMESTAMPTZ NULL,
+            corrected_ended_at TIMESTAMPTZ NULL,
+            corrected_duration_min DOUBLE PRECISION NULL,
+            integrity_status TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            migration_ref TEXT NOT NULL,
+            recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (downtime_event_id, migration_ref)
+        )
+    """)
+    op.execute("""
+        CREATE INDEX IF NOT EXISTS ix_downtime_integrity_audit_branch
+        ON downtime_integrity_audit (branch_id, downtime_event_id)
+    """)
+
+    # Preserve exact original values into downtime_integrity_audit BEFORE repairing any ended_at <= started_at row
+    op.execute("""
+        INSERT INTO downtime_integrity_audit (
+            downtime_event_id, branch_id,
+            original_started_at, original_ended_at, original_duration_min,
+            corrected_started_at, corrected_ended_at, corrected_duration_min,
+            integrity_status, reason, migration_ref
+        )
+        SELECT
+            id, branch_id,
+            started_at, ended_at, duration_min,
+            started_at,
+            started_at + (GREATEST(duration_min, 1.0) * INTERVAL '1 minute'),
+            GREATEST(duration_min, 1.0),
+            'REPAIRED_WITH_ORIGINAL_PRESERVED',
+            'Historical row had ended_at <= started_at; original timestamps preserved before enforcing valid-interval CHECK constraint.',
+            '0010_phase3b1_shift_breaks'
+        FROM downtime_events
+        WHERE started_at IS NOT NULL AND ended_at IS NOT NULL AND ended_at <= started_at
+        ON CONFLICT (downtime_event_id, migration_ref) DO NOTHING
+    """)
+
     op.execute("""
         UPDATE downtime_events
         SET ended_at = started_at + (GREATEST(duration_min, 1.0) * INTERVAL '1 minute')
