@@ -1,8 +1,10 @@
+import { useState } from 'react';
 import {
   DataSourceBadge,
   EmptyState,
   KpiCard,
   NoticeBanner,
+  ProvenanceBadge,
   StatusBadge,
   TabBar,
 } from '../components/UiPrimitives';
@@ -28,7 +30,45 @@ export function ProductionOeePage({
   const fin = suite?.financial_kpis || {};
   const pareto = suite?.alarms_center?.downtime_pareto || [];
   const downtimeEvents = suite?.alarms_center?.downtime_events || [];
+  const shifts = suite?.shifts || [];
   const tab = TABS.some((t) => t.id === activeTab) ? activeTab : 'orders';
+
+  const [selectedShift, setSelectedShift] = useState('');
+  const [shiftDate, setShiftDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [shiftReport, setShiftReport] = useState(null);
+  const [shiftLoading, setShiftLoading] = useState(false);
+
+  const loadShiftReport = async (code, dt) => {
+    setSelectedShift(code);
+    if (!code) {
+      setShiftReport(null);
+      return;
+    }
+    setShiftLoading(true);
+    try {
+      const res = await fetch(`/api/v1/oee/report?shift_code=${encodeURIComponent(code)}&shift_date=${encodeURIComponent(dt)}`, {
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'SmartFactory' },
+      });
+      if (res.ok) {
+        setShiftReport(await res.json());
+      }
+    } finally {
+      setShiftLoading(false);
+    }
+  };
+
+  const activeOee = shiftReport?.plant
+    ? {
+        availability_pct: shiftReport.plant.availability_pct,
+        performance_pct: shiftReport.plant.performance_pct,
+        quality_pct: shiftReport.plant.quality_pct,
+        oee_estimate: shiftReport.plant.oee_pct,
+        oee_reliability: shiftReport.plant.data_reliability,
+        data_provenance: shiftReport.plant.data_provenance,
+        oee_breakdown: shiftReport.plant.audit_breakdown,
+      }
+    : oee;
 
   return (
     <div className="sf-stack" style={{ gap: 16 }}>
@@ -38,10 +78,13 @@ export function ProductionOeePage({
         tone="info"
         title={isAr ? 'محرك OEE الزمني الفعلي (PostgreSQL Time-Series — Phase 3B)' : 'Real Time-Series OEE Engine (PostgreSQL — Phase 3B)'}
         action={
-          <StatusBadge
-            label={oee.oee_reliability || 'INSUFFICIENT_DATA'}
-            tone={oee.oee_reliability === 'VERIFIED_TIMESERIES' ? 'running' : oee.oee_reliability === 'PARTIAL_DATA' ? 'idle' : 'offline'}
-          />
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <ProvenanceBadge status={activeOee.data_provenance || activeOee.oee_reliability || 'INSUFFICIENT_DATA'} lang={lang} />
+            <StatusBadge
+              label={activeOee.oee_reliability || 'INSUFFICIENT_DATA'}
+              tone={activeOee.oee_reliability === 'VERIFIED_TIMESERIES' ? 'running' : activeOee.oee_reliability === 'PARTIAL_DATA' ? 'idle' : 'offline'}
+            />
+          </div>
         }
       >
         {isAr
@@ -69,7 +112,7 @@ export function ProductionOeePage({
                   <div className="sf-grid-3">
                     <div className="sf-subcard">
                       <span className="txt-muted" style={{ fontSize: 11.5 }}>OEE</span>
-                      <strong>{fmt(oee.oee_estimate, 1)}%</strong>
+                      <strong>{oee.oee_estimate != null && oee.oee_reliability !== 'INSUFFICIENT_DATA' ? `${fmt(oee.oee_estimate, 1)}%` : '—'}</strong>
                     </div>
                     <div className="sf-subcard">
                       <span className="txt-muted" style={{ fontSize: 11.5 }}>{isAr ? 'الإنتاج الجيد' : 'Good Qty'}</span>
@@ -154,43 +197,93 @@ export function ProductionOeePage({
 
       {tab === 'oee' && (
         <>
+          {shifts.length > 0 && (
+            <section className="sf-card">
+              <div className="sf-row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+                <strong>{isAr ? 'نطاق تقرير OEE حسب الوردية' : 'Shift-Scoped OEE Report Window'}</strong>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <select
+                    className="sf-input"
+                    style={{ width: 'auto', minWidth: 190 }}
+                    value={selectedShift}
+                    onChange={(e) => loadShiftReport(e.target.value, shiftDate)}
+                  >
+                    <option value="">{isAr ? 'آخر 8 ساعات (افتراضي)' : 'Last 8 Hours (Default)'}</option>
+                    {shifts.map((s) => (
+                      <option key={s.shift_code} value={s.shift_code}>
+                        {s.shift_code} — {isAr ? s.name_ar : s.name_en} ({String(s.start_time_local).slice(0, 5)}–{String(s.end_time_local).slice(0, 5)})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="date"
+                    className="sf-input"
+                    style={{ width: 'auto' }}
+                    value={shiftDate}
+                    onChange={(e) => {
+                      setShiftDate(e.target.value);
+                      if (selectedShift) loadShiftReport(selectedShift, e.target.value);
+                    }}
+                  />
+                  {shiftLoading && <span className="txt-muted" style={{ fontSize: 12 }}>{isAr ? 'جاري الحساب...' : 'Computing...'}</span>}
+                </div>
+              </div>
+              {shiftReport?.shift_context && (
+                <div className="txt-muted" style={{ fontSize: 12, marginTop: 8 }} dir="ltr">
+                  {shiftReport.shift_context.shift_code} · TZ: {shiftReport.shift_context.timezone_name} ·{' '}
+                  {shiftReport.shift_context.window_start_local} → {shiftReport.shift_context.window_end_local}
+                  {shiftReport.shift_context.crosses_midnight ? ' (Crosses Midnight)' : ''} · Planned Break:{' '}
+                  {fmt((shiftReport.shift_context.effective_planned_break_sec || 0) / 60, 0)} min
+                </div>
+              )}
+            </section>
+          )}
+
           <div className="sf-grid-4">
-            <KpiCard label={isAr ? 'الإتاحة (Availability)' : 'Availability'} value={oee.availability_pct != null ? `${fmt(oee.availability_pct, 1)}%` : '—'} tone="running" />
-            <KpiCard label={isAr ? 'الأداء (Performance)' : 'Performance'} value={oee.performance_pct != null ? `${fmt(oee.performance_pct, 1)}%` : '—'} tone="info" />
-            <KpiCard label={isAr ? 'الجودة (Quality)' : 'Quality'} value={oee.quality_pct != null ? `${fmt(oee.quality_pct, 1)}%` : '—'} tone="running" />
-            <KpiCard label={isAr ? 'الكفاءة الكلية (OEE)' : 'Overall OEE'} value={oee.oee_estimate != null ? `${fmt(oee.oee_estimate, 1)}%` : '—'} tone="idle" />
+            <KpiCard label={isAr ? 'الإتاحة (Availability)' : 'Availability'} value={activeOee.availability_pct != null ? `${fmt(activeOee.availability_pct, 1)}%` : '—'} tone="running" />
+            <KpiCard label={isAr ? 'الأداء (Performance)' : 'Performance'} value={activeOee.performance_pct != null ? `${fmt(activeOee.performance_pct, 1)}%` : '—'} tone="info" />
+            <KpiCard label={isAr ? 'الجودة (Quality)' : 'Quality'} value={activeOee.quality_pct != null ? `${fmt(activeOee.quality_pct, 1)}%` : '—'} tone="running" />
+            <KpiCard
+              label={isAr ? 'الكفاءة الكلية (OEE)' : 'Overall OEE'}
+              value={activeOee.oee_estimate != null && activeOee.oee_reliability !== 'INSUFFICIENT_DATA' ? `${fmt(activeOee.oee_estimate, 1)}%` : '—'}
+              badge={<ProvenanceBadge status={activeOee.data_provenance || activeOee.oee_reliability || 'INSUFFICIENT_DATA'} lang={lang} />}
+              tone="idle"
+            />
           </div>
 
-          {oee.oee_breakdown && (
+          {activeOee.oee_breakdown && (
             <section className="sf-card">
               <div className="sf-card-head">
                 <div>
                   <h2>{isAr ? 'تفاصيل تدقيق معادلة OEE (Audit Breakdown)' : 'OEE Formula Audit Breakdown'}</h2>
                 </div>
-                <StatusBadge
-                  label={oee.oee_reliability || 'INSUFFICIENT_DATA'}
-                  tone={oee.oee_reliability === 'VERIFIED_TIMESERIES' ? 'running' : 'idle'}
-                />
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <ProvenanceBadge status={activeOee.data_provenance || 'INSUFFICIENT_DATA'} lang={lang} />
+                  <StatusBadge
+                    label={activeOee.oee_reliability || 'INSUFFICIENT_DATA'}
+                    tone={activeOee.oee_reliability === 'VERIFIED_TIMESERIES' ? 'running' : 'idle'}
+                  />
+                </div>
               </div>
               <div className="sf-grid-4">
                 <div className="sf-subcard">
                   <span className="txt-muted" style={{ fontSize: 11.5 }}>{isAr ? 'زمن التشغيل الفعلي (Run)' : 'Run Time'}</span>
-                  <strong dir="ltr">{fmt(oee.oee_breakdown.run_time_sec / 60, 1)} min</strong>
+                  <strong dir="ltr">{fmt(activeOee.oee_breakdown.run_time_sec / 60, 1)} min</strong>
                 </div>
                 <div className="sf-subcard">
                   <span className="txt-muted" style={{ fontSize: 11.5 }}>{isAr ? 'زمن الإنتاج المخطط' : 'Planned Prod. Time'}</span>
-                  <strong dir="ltr">{fmt(oee.oee_breakdown.planned_production_time_sec / 60, 1)} min</strong>
+                  <strong dir="ltr">{fmt(activeOee.oee_breakdown.planned_production_time_sec / 60, 1)} min</strong>
                 </div>
                 <div className="sf-subcard">
                   <span className="txt-muted" style={{ fontSize: 11.5 }}>{isAr ? 'توقف مخطط / غير مخطط' : 'Planned / Unplanned'}</span>
                   <strong dir="ltr">
-                    {fmt(oee.oee_breakdown.planned_downtime_sec / 60, 1)} / {fmt(oee.oee_breakdown.unplanned_stop_time_sec / 60, 1)} min
+                    {fmt(activeOee.oee_breakdown.planned_downtime_sec / 60, 1)} / {fmt(activeOee.oee_breakdown.unplanned_stop_time_sec / 60, 1)} min
                   </strong>
                 </div>
                 <div className="sf-subcard">
                   <span className="txt-muted" style={{ fontSize: 11.5 }}>{isAr ? 'فجوة بيانات مفقودة' : 'Missing Data Gap'}</span>
-                  <strong className={oee.oee_breakdown.missing_data_sec > 60 ? 'txt-warn' : ''} dir="ltr">
-                    {fmt(oee.oee_breakdown.missing_data_sec / 60, 1)} min ({fmt(oee.oee_breakdown.sample_count, 0)} samples)
+                  <strong className={activeOee.oee_breakdown.missing_data_sec > 60 ? 'txt-warn' : ''} dir="ltr">
+                    {fmt(activeOee.oee_breakdown.missing_data_sec / 60, 1)} min ({fmt(activeOee.oee_breakdown.sample_count, 0)} samples)
                   </strong>
                 </div>
               </div>

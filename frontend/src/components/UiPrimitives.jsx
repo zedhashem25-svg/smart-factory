@@ -4,6 +4,21 @@ export function StatusBadge({ label, tone = 'offline' }) {
   return <span className={`sf-badge tone-${tone}`}>{label}</span>;
 }
 
+const PROVENANCE_META = {
+  MEASURED: { ar: 'مقاس فعليًا (MEASURED)', en: 'MEASURED', tone: 'running' },
+  DERIVED: { ar: 'مشتق حسابيًا (DERIVED)', en: 'DERIVED', tone: 'info' },
+  SIMULATOR: { ar: 'بيانات محاكي (SIMULATOR)', en: 'SIMULATOR', tone: 'idle' },
+  STALE: { ar: 'بيانات قديمة (STALE)', en: 'STALE', tone: 'fault' },
+  INSUFFICIENT_DATA: { ar: 'بيانات غير كافية', en: 'INSUFFICIENT_DATA', tone: 'offline' },
+  NOT_METERED: { ar: 'غير مقاس (NOT METERED)', en: 'NOT METERED', tone: 'offline' },
+};
+
+export function ProvenanceBadge({ status = 'INSUFFICIENT_DATA', lang = 'ar' }) {
+  const key = String(status || 'INSUFFICIENT_DATA').toUpperCase();
+  const meta = PROVENANCE_META[key] || PROVENANCE_META.INSUFFICIENT_DATA;
+  return <span className={`sf-badge tone-${meta.tone}`}>{lang === 'ar' ? meta.ar : meta.en}</span>;
+}
+
 export function DataSourceBadge({ type = 'STREAM', lang = 'ar', customLabel }) {
   const meta = DATA_PROVENANCE[type] || DATA_PROVENANCE.STREAM;
   const text = customLabel || (lang === 'ar' ? meta.ar : meta.en);
@@ -25,8 +40,9 @@ export function KpiCard({ label, value, sub, tone = 'info', badge }) {
   );
 }
 
-export function RadialGauge({ value = 0, size = 54, stroke = 5, color = '#0ea5e9' }) {
-  const pct = Math.min(Math.max(Number(value) || 0, 0), 100);
+export function RadialGauge({ value = null, size = 54, stroke = 5, color = '#0ea5e9' }) {
+  const isMissing = value === null || value === undefined || Number.isNaN(Number(value));
+  const pct = isMissing ? 0 : Math.min(Math.max(Number(value), 0), 100);
   const r = (size - stroke) / 2;
   const circ = 2 * Math.PI * r;
   const offset = circ - (pct / 100) * circ;
@@ -42,20 +58,22 @@ export function RadialGauge({ value = 0, size = 54, stroke = 5, color = '#0ea5e9
           stroke="rgba(148,163,184,0.2)"
           strokeWidth={stroke}
         />
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={r}
-          fill="none"
-          stroke={color}
-          strokeWidth={stroke}
-          strokeDasharray={circ}
-          strokeDashoffset={offset}
-          strokeLinecap="round"
-          transform={`rotate(-90 ${size / 2} ${size / 2})`}
-        />
+        {!isMissing && (
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={r}
+            fill="none"
+            stroke={color}
+            strokeWidth={stroke}
+            strokeDasharray={circ}
+            strokeDashoffset={offset}
+            strokeLinecap="round"
+            transform={`rotate(-90 ${size / 2} ${size / 2})`}
+          />
+        )}
       </svg>
-      <span className="sf-radial-val">{Math.round(pct)}%</span>
+      <span className="sf-radial-val">{isMissing ? '—' : `${Math.round(pct)}%`}</span>
     </div>
   );
 }

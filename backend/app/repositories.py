@@ -8,7 +8,7 @@ Phase 3A Closure Guarantees:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.auth import LOCAL_BRANCH_ID
@@ -150,23 +150,29 @@ class OperationalRepository:
         if dt_type not in {"PLANNED", "UNPLANNED"}:
             dt_type = "UNPLANNED"
         event_key = ev.get("event_key")
+        dur_min = max(float(ev["duration_min"]), 0.0)
+        ts_val = ev.get("ts") if isinstance(ev.get("ts"), datetime) else datetime.now(timezone.utc)
+        ended_at = ev.get("ended_at") if isinstance(ev.get("ended_at"), datetime) else ts_val
+        started_at = ev.get("started_at") if isinstance(ev.get("started_at"), datetime) else (ended_at - timedelta(minutes=dur_min))
+        if ended_at > started_at and ev.get("started_at") is not None and ev.get("ended_at") is not None:
+            dur_min = round((ended_at - started_at).total_seconds() / 60.0, 2)
         with db_connection() as conn:
             row = conn.execute(
                 """
                 INSERT INTO downtime_events (
                     ts, machine_id, state_desc, duration_min, reason_code,
                     reason_label_ar, cost_loss_egp, note, actor, branch_id,
-                    downtime_type, work_order_code, event_key
+                    downtime_type, work_order_code, event_key, started_at, ended_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (branch_id, event_key) WHERE event_key IS NOT NULL DO NOTHING
-                RETURNING id, ts
+                RETURNING id, ts, started_at, ended_at
                 """,
                 (
-                    ev.get("ts") if isinstance(ev.get("ts"), datetime) else datetime.now(timezone.utc),
+                    ts_val,
                     ev["machine_id"],
                     ev["state_desc"],
-                    float(ev["duration_min"]),
+                    dur_min,
                     ev["reason_code"],
                     ev["reason_label_ar"],
                     float(ev["cost_loss_egp"]),
@@ -176,12 +182,14 @@ class OperationalRepository:
                     dt_type,
                     ev.get("work_order_code", ""),
                     event_key,
+                    started_at,
+                    ended_at,
                 ),
             ).fetchone()
             if row is None and event_key:
                 existing = conn.execute(
                     """
-                    SELECT id, ts, machine_id, state_desc, duration_min, reason_code,
+                    SELECT id, ts, started_at, ended_at, machine_id, state_desc, duration_min, reason_code,
                            reason_label_ar, cost_loss_egp, note, actor, branch_id,
                            downtime_type, work_order_code, event_key
                     FROM downtime_events
@@ -194,15 +202,59 @@ class OperationalRepository:
                         **dict(existing),
                         "deduplicated": True,
                         "ts": existing["ts"].isoformat() if hasattr(existing["ts"], "isoformat") else str(existing["ts"]),
+                        "started_at": existing["started_at"].isoformat() if hasattr(existing["started_at"], "isoformat") else None,
+                        "ended_at": existing["ended_at"].isoformat() if hasattr(existing["ended_at"], "isoformat") else None,
                     }
             return {
                 **ev,
                 "id": int(row["id"]),
                 "branch_id": branch_id,
                 "downtime_type": dt_type,
+                "duration_min": dur_min,
                 "deduplicated": False,
                 "ts": row["ts"].isoformat() if hasattr(row["ts"], "isoformat") else str(row["ts"]),
+                "started_at": row["started_at"].isoformat() if hasattr(row["started_at"], "isoformat") else None,
+                "ended_at": row["ended_at"].isoformat() if hasattr(row["ended_at"], "isoformat") else None,
             }
+
+    def load_downtime_events_window(
+        self,
+        *,
+        branch_id: str | None,
+        window_start: datetime,
+        window_end: datetime,
+        machine_id: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Load all downtime events whose [started_at, ended_at] interval overlaps [window_start, window_end]."""
+        conditions = [
+            "COALESCE(ended_at, ts) > %s",
+            "COALESCE(started_at, ts - (GREATEST(duration_min, 0.0) * INTERVAL '1 minute')) < %s",
+        ]
+        params: list[Any] = [window_start, window_end]
+        if branch_id is not None:
+            conditions.append("branch_id = %s")
+            params.append(branch_id)
+        if machine_id is not None:
+            conditions.append("machine_id = %s")
+            params.append(machine_id)
+        where_sql = " AND ".join(conditions)
+        with db_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, ts, machine_id, duration_min, downtime_type, reason_code,
+                       work_order_code, event_key,
+                       COALESCE(started_at, ts - (GREATEST(duration_min, 0.0) * INTERVAL '1 minute')) AS started_at,
+                       COALESCE(ended_at, ts) AS ended_at
+                FROM downtime_events
+                WHERE {where_sql}
+                ORDER BY started_at ASC, id ASC
+                """,
+                params,
+            ).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            grouped.setdefault(str(r["machine_id"]), []).append(dict(r))
+        return grouped
 
     def sum_downtime_by_machine(
         self,
@@ -282,7 +334,71 @@ class OperationalRepository:
             grouped.setdefault(m_id, []).append(dict(r))
         return grouped
 
-    # ---------------- SHIFTS ----------------
+    # ---------------- BRANCHES & SHIFTS ----------------
+    def get_branch_timezone(self, branch_id: str | None) -> str:
+        target = branch_id or LOCAL_BRANCH_ID
+        with db_connection() as conn:
+            row = conn.execute(
+                "SELECT timezone_name FROM branches WHERE branch_id = %s",
+                (target,),
+            ).fetchone()
+            if row and row.get("timezone_name"):
+                return str(row["timezone_name"])
+            return "UTC"
+
+    def get_shift(self, shift_code: str, *, branch_id: str | None) -> dict[str, Any] | None:
+        with db_connection() as conn:
+            if branch_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM shifts WHERE branch_id = %s AND shift_code = %s",
+                    (branch_id, shift_code),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM shifts WHERE shift_code = %s ORDER BY branch_id ASC LIMIT 1",
+                    (shift_code,),
+                ).fetchone()
+            if row is None:
+                return None
+            return {
+                **dict(row),
+                "start_time_local": str(row["start_time_local"]),
+                "end_time_local": str(row["end_time_local"]),
+                "updated_at": row["updated_at"].isoformat() if hasattr(row["updated_at"], "isoformat") else str(row["updated_at"]),
+            }
+
+    def list_telemetry_dedup_archive(self, *, branch_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT archive_id, original_id, factory_id, machine_id, ts, conflict_type, migration_ref, archived_at
+                    FROM telemetry_dedup_archive
+                    WHERE factory_id = %s
+                    ORDER BY archived_at DESC, archive_id DESC
+                    LIMIT %s
+                    """,
+                    (branch_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT archive_id, original_id, factory_id, machine_id, ts, conflict_type, migration_ref, archived_at
+                    FROM telemetry_dedup_archive
+                    ORDER BY archived_at DESC, archive_id DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [
+                {
+                    **dict(r),
+                    "ts": r["ts"].isoformat() if hasattr(r["ts"], "isoformat") else str(r["ts"]),
+                    "archived_at": r["archived_at"].isoformat() if hasattr(r["archived_at"], "isoformat") else str(r["archived_at"]),
+                }
+                for r in rows
+            ]
+
     def load_shifts(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:
         with db_connection() as conn:
             if branch_id is not None:

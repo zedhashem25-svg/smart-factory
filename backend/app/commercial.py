@@ -250,14 +250,20 @@ class CommercialStore:
         downtime_type: str = "UNPLANNED",
         work_order_code: str = "",
         event_key: str | None = None,
+        started_at: datetime | None = None,
+        ended_at: datetime | None = None,
     ) -> dict[str, Any]:
         wo = self.work_orders.get(machine_id, DEFAULT_WORK_ORDERS["M-001"])
         hr_cost = float(wo.get("downtime_hour_cost_egp", 6500.0))
+        if started_at is not None and ended_at is not None and ended_at > started_at:
+            duration_min = round((ended_at - started_at).total_seconds() / 60.0, 2)
         cost_loss = round((max(duration_min, 1.0) / 60.0) * hr_cost, 1)
         label_ar = DOWNTIME_REASON_CATALOG.get(reason_code, reason_code)
         entry = {
             "id": self._next_event_id,
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": ended_at if ended_at is not None else datetime.now(timezone.utc),
+            "started_at": started_at,
+            "ended_at": ended_at,
             "machine_id": machine_id,
             "state_desc": state_desc,
             "duration_min": round(float(duration_min), 1),
@@ -364,15 +370,21 @@ class CommercialStore:
             ts_rep = (timeseries_reports or {}).get(m_id)
             ts_energy = ts_rep["energy"] if ts_rep else {}
             if ts_rep and ts_energy.get("energy_kwh") is not None:
-                energy_kwh = round(float(ts_energy["energy_kwh"]), 2)
-                idle_kwh = round(float(ts_energy.get("idle_kwh") or 0.0), 2)
+                energy_kwh: float | None = round(float(ts_energy["energy_kwh"]), 2)
+                idle_kwh: float | None = round(float(ts_energy.get("idle_kwh") or 0.0), 2)
+                energy_cost_egp: float | None = round(energy_kwh * self.electricity_tariff_egp, 1)
+                idle_waste_egp: float | None = round(idle_kwh * self.electricity_tariff_egp, 1)
+                energy_reliability = str(ts_energy.get("energy_reliability") or "VERIFIED_DERIVED")
+                energy_provenance = str(ts_energy.get("data_provenance") or "DERIVED")
             else:
-                energy_kwh = 0.0
-                idle_kwh = 0.0
-            energy_cost_egp = round(energy_kwh * self.electricity_tariff_egp, 1)
-            idle_waste_egp = round(idle_kwh * self.electricity_tariff_egp, 1)
+                energy_kwh = None
+                idle_kwh = None
+                energy_cost_egp = None
+                idle_waste_egp = None
+                energy_reliability = "INSUFFICIENT_DATA"
+                energy_provenance = "INSUFFICIENT_DATA"
             delta_good_win = int(ts_rep["audit_breakdown"]["delta_good_count"]) if ts_rep else 0
-            sec_per_1000 = round((energy_kwh / delta_good_win) * 1000.0, 2) if delta_good_win > 0 else 0.0
+            sec_per_1000 = round((energy_kwh / delta_good_win) * 1000.0, 2) if (energy_kwh is not None and delta_good_win > 0) else None
 
             completion_pct = round(min((item.good_count / max(target_qty, 1)) * 100.0, 100.0), 1)
             remaining_qty = max(target_qty - int(item.good_count), 0)
@@ -415,6 +427,8 @@ class CommercialStore:
                 "downtime_hour_cost_egp": hr_cost,
                 "energy_kwh": energy_kwh,
                 "energy_cost_egp": energy_cost_egp,
+                "energy_reliability": energy_reliability,
+                "energy_provenance": energy_provenance,
                 "idle_kwh": idle_kwh,
                 "idle_waste_egp": idle_waste_egp,
                 "sec_kwh_per_1000": sec_per_1000,
@@ -423,14 +437,17 @@ class CommercialStore:
                 "machine_perf_pct": m_perf,
                 "machine_qual_pct": m_qual,
                 "oee_reliability": m_oee_reliability,
+                "data_provenance": ts_rep.get("data_provenance", "INSUFFICIENT_DATA") if ts_rep else "INSUFFICIENT_DATA",
                 "oee_breakdown": ts_rep["audit_breakdown"] if ts_rep else None,
                 "timeseries_energy": ts_energy,
                 "sparkline_power": spark_p,
                 "sparkline_cycle": spark_c,
             })
 
-            total_energy_kwh += energy_kwh
-            total_idle_kwh += idle_kwh
+            if energy_kwh is not None:
+                total_energy_kwh += energy_kwh
+            if idle_kwh is not None:
+                total_idle_kwh += idle_kwh
             total_scrap_loss_egp += scrap_loss_egp
             total_speed_loss_parts += lost_parts
             total_speed_loss_egp += speed_loss_egp

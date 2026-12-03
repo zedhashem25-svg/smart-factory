@@ -2,6 +2,7 @@ import {
   DataSourceBadge,
   KpiCard,
   NoticeBanner,
+  ProvenanceBadge,
   StatusBadge,
   TabBar,
 } from '../components/UiPrimitives';
@@ -78,6 +79,7 @@ export function EnergyPage({ suite, lang, activeTab, onChangeTab }) {
                   <th>{isAr ? 'هدر الخمول (kWh)' : 'Idle Waste (kWh)'}</th>
                   <th>{isAr ? 'التكلفة (ج.م)' : 'Cost (EGP)'}</th>
                   <th>{isAr ? 'SEC (kWh/1k pcs)' : 'SEC (kWh/1k)'}</th>
+                  <th>{isAr ? 'مصدر الموثوقية' : 'Provenance'}</th>
                 </tr>
               </thead>
               <tbody>
@@ -85,10 +87,11 @@ export function EnergyPage({ suite, lang, activeTab, onChangeTab }) {
                   <tr key={m.machine_id}>
                     <td><span className="sf-code-pill">{m.machine_id}</span></td>
                     <td dir="ltr"><b>{fmt(m.power_kw, 2)}</b></td>
-                    <td dir="ltr">{fmt(m.energy_kwh, 1)}</td>
-                    <td className={m.idle_kwh > 5 ? 'txt-warn' : ''} dir="ltr">{fmt(m.idle_kwh, 1)}</td>
-                    <td dir="ltr">{fmt(m.energy_cost_egp, 0)}</td>
-                    <td dir="ltr">{fmt(m.sec_kwh_per_1000, 2)}</td>
+                    <td dir="ltr">{m.energy_kwh != null ? fmt(m.energy_kwh, 1) : '—'}</td>
+                    <td className={(m.idle_kwh || 0) > 5 ? 'txt-warn' : ''} dir="ltr">{m.idle_kwh != null ? fmt(m.idle_kwh, 1) : '—'}</td>
+                    <td dir="ltr">{m.energy_cost_egp != null ? fmt(m.energy_cost_egp, 0) : '—'}</td>
+                    <td dir="ltr">{m.sec_kwh_per_1000 != null ? fmt(m.sec_kwh_per_1000, 2) : '—'}</td>
+                    <td><ProvenanceBadge status={m.energy_provenance || m.energy_reliability || 'INSUFFICIENT_DATA'} lang={lang} /></td>
                   </tr>
                 ))}
               </tbody>
@@ -144,10 +147,7 @@ export function EnergyPage({ suite, lang, activeTab, onChangeTab }) {
                           : '—'}
                       </td>
                       <td>
-                        <StatusBadge
-                          label={has3p ? (isAr ? '3-Phase مقاس' : '3P Metered') : (isAr ? 'قناة مفردة فقط' : 'Single Channel')}
-                          tone={has3p ? 'running' : 'offline'}
-                        />
+                        <ProvenanceBadge status={has3p ? 'MEASURED' : 'NOT_METERED'} lang={lang} />
                       </td>
                     </tr>
                   );

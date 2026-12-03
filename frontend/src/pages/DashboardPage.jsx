@@ -3,6 +3,7 @@ import {
   EmptyState,
   KpiCard,
   NoticeBanner,
+  ProvenanceBadge,
   RadialGauge,
   StatusBadge,
 } from '../components/UiPrimitives';
@@ -40,15 +41,14 @@ export function DashboardPage({
       <div className="sf-grid-4">
         <KpiCard
           label={isAr ? 'كفاءة المعدات (OEE)' : 'Overall OEE'}
-          value={oee.oee_estimate != null ? `${fmt(oee.oee_estimate, 1)}%` : '—'}
+          value={oee.oee_estimate != null && oee.oee_reliability !== 'INSUFFICIENT_DATA' ? `${fmt(oee.oee_estimate, 1)}%` : '—'}
           tone="running"
-          badge={
-            <StatusBadge
-              label={oee.oee_reliability || 'INSUFFICIENT_DATA'}
-              tone={oee.oee_reliability === 'VERIFIED_TIMESERIES' ? 'running' : oee.oee_reliability === 'PARTIAL_DATA' ? 'idle' : 'offline'}
-            />
+          badge={<ProvenanceBadge status={oee.data_provenance || oee.oee_reliability || 'INSUFFICIENT_DATA'} lang={lang} />}
+          sub={
+            oee.oee_estimate != null
+              ? `A ${fmt(oee.availability_pct, 1)}% · P ${fmt(oee.performance_pct, 1)}% · Q ${fmt(oee.quality_pct, 1)}%`
+              : isAr ? 'بيانات غير كافية لحساب OEE موثوق' : 'Insufficient data for reliable OEE'
           }
-          sub={`A ${fmt(oee.availability_pct, 1)}% · P ${fmt(oee.performance_pct, 1)}% · Q ${fmt(oee.quality_pct, 1)}%`}
         />
         <KpiCard
           label={isAr ? 'الإنتاج الفعلي / المستهدف' : 'Actual vs Target'}

@@ -3,6 +3,13 @@
 Revision ID: 0008_industrial_data_and_oee
 Revises: 0007_composite_branch_keys
 Create Date: 2026-12-04 00:05:00.000000
+
+Deduplication Policy (Auditable & Non-Destructive):
+Before enforcing UNIQUE (factory_id, machine_id, ts), every duplicate row (a.id > b.id) is archived
+into `telemetry_dedup_archive` with `conflict_type`:
+  - 'EXACT_DUPLICATE' when all industrial measurement fields match the retained row
+  - 'PAYLOAD_CONFLICT' when the same (factory_id, machine_id, ts) carried different measurements
+No historical conflicting industrial data is silently lost.
 """
 from __future__ import annotations
 
@@ -25,7 +32,63 @@ def upgrade() -> None:
     op.execute("ALTER TABLE telemetry ADD COLUMN IF NOT EXISTS current_l3_a DOUBLE PRECISION NULL")
     op.execute("ALTER TABLE telemetry ADD COLUMN IF NOT EXISTS energy_kwh_total DOUBLE PRECISION NULL")
 
-    # Remove any exact duplicate (factory_id, machine_id, ts) rows before adding unique dedup index
+    # 1b. Auditable deduplication archive table (preserves exact duplicates & payload conflicts)
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS telemetry_dedup_archive (
+            archive_id BIGSERIAL PRIMARY KEY,
+            original_id BIGINT NULL,
+            factory_id TEXT NOT NULL,
+            machine_id TEXT NOT NULL,
+            ts TIMESTAMPTZ NOT NULL,
+            conflict_type TEXT NOT NULL,
+            migration_ref TEXT NOT NULL DEFAULT '0008_industrial_data_and_oee',
+            payload_json JSONB NOT NULL,
+            archived_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    """)
+    op.execute("""
+        CREATE INDEX IF NOT EXISTS ix_telemetry_dedup_archive_branch_ts
+        ON telemetry_dedup_archive (factory_id, machine_id, ts DESC)
+    """)
+
+    # Archive any duplicate (factory_id, machine_id, ts) rows with conflict classification BEFORE removing from primary table
+    op.execute("""
+        WITH ranked AS (
+            SELECT
+                t.*,
+                FIRST_VALUE(t.id) OVER (PARTITION BY t.factory_id, t.machine_id, t.ts ORDER BY t.id ASC) AS keep_id,
+                ROW_NUMBER() OVER (PARTITION BY t.factory_id, t.machine_id, t.ts ORDER BY t.id ASC) AS rn
+            FROM telemetry t
+        )
+        INSERT INTO telemetry_dedup_archive (
+            original_id, factory_id, machine_id, ts, conflict_type, migration_ref, payload_json
+        )
+        SELECT
+            dup.id,
+            dup.factory_id,
+            dup.machine_id,
+            dup.ts,
+            CASE
+                WHEN dup.state_desc IS NOT DISTINCT FROM keep.state_desc
+                 AND dup.status IS NOT DISTINCT FROM keep.status
+                 AND dup.total_count IS NOT DISTINCT FROM keep.total_count
+                 AND dup.good_count IS NOT DISTINCT FROM keep.good_count
+                 AND dup.reject_count IS NOT DISTINCT FROM keep.reject_count
+                 AND dup.power_kw IS NOT DISTINCT FROM keep.power_kw
+                 AND dup.current_a IS NOT DISTINCT FROM keep.current_a
+                 AND dup.voltage_v IS NOT DISTINCT FROM keep.voltage_v
+                 AND dup.pf IS NOT DISTINCT FROM keep.pf
+                 AND dup.temp_c IS NOT DISTINCT FROM keep.temp_c
+                THEN 'EXACT_DUPLICATE'
+                ELSE 'PAYLOAD_CONFLICT'
+            END AS conflict_type,
+            '0008_industrial_data_and_oee',
+            to_jsonb(dup) - 'keep_id' - 'rn'
+        FROM ranked dup
+        JOIN telemetry keep ON keep.id = dup.keep_id
+        WHERE dup.rn > 1
+    """)
+
     op.execute("""
         DELETE FROM telemetry a
         USING telemetry b
@@ -96,7 +159,24 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """Reversible downgrade: drops 0008 indexes/shifts/optional columns while preserving telemetry_dedup_archive.
+
+    NOTE: Restoring single-column PKs on machine_profiles/assets_registry/alarm_rules is intentionally
+    guarded (skipped if multi-branch colliding keys exist) to avoid destructive data loss.
+    `telemetry_dedup_archive` is intentionally retained so archived conflict evidence is never destroyed.
+    """
     op.execute("DROP INDEX IF EXISTS uq_downtime_events_branch_key")
+    op.execute("ALTER TABLE downtime_events DROP COLUMN IF EXISTS event_key")
+    op.execute("ALTER TABLE downtime_events DROP COLUMN IF EXISTS work_order_code")
+    op.execute("ALTER TABLE downtime_events DROP COLUMN IF EXISTS downtime_type")
     op.execute("DROP TABLE IF EXISTS shifts")
     op.execute("DROP INDEX IF EXISTS ix_telemetry_factory_machine_ts")
     op.execute("DROP INDEX IF EXISTS uq_telemetry_branch_machine_ts")
+    op.execute("ALTER TABLE telemetry DROP COLUMN IF EXISTS energy_kwh_total")
+    op.execute("ALTER TABLE telemetry DROP COLUMN IF EXISTS current_l3_a")
+    op.execute("ALTER TABLE telemetry DROP COLUMN IF EXISTS current_l2_a")
+    op.execute("ALTER TABLE telemetry DROP COLUMN IF EXISTS current_l1_a")
+    op.execute("ALTER TABLE telemetry DROP COLUMN IF EXISTS voltage_l3_v")
+    op.execute("ALTER TABLE telemetry DROP COLUMN IF EXISTS voltage_l2_v")
+    op.execute("ALTER TABLE telemetry DROP COLUMN IF EXISTS voltage_l1_v")
+    op.execute("ALTER TABLE telemetry DROP COLUMN IF EXISTS data_source")

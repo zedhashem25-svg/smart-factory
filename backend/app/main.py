@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import urllib.request
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,8 @@ from app.enterprise import EnterpriseEngine
 from app.oee_engine import (
     aggregate_plant_oee,
     compute_machine_timeseries_oee_and_energy,
+    compute_shift_break_overlap_sec,
+    resolve_shift_window,
 )
 from app.protocols import (
     ReadOnlyProtocolViolationError,
@@ -357,9 +359,10 @@ flush_task: asyncio.Task | None = None
 def db_write_raw(item: Telemetry) -> bool:
     if not is_db_configured():
         return False
+    payload = item.model_dump()
     try:
-        with db_connection(timeout=2, as_dict=False) as conn:
-            conn.execute("""
+        with db_connection(timeout=2, as_dict=True) as conn:
+            cur = conn.execute("""
                 INSERT INTO telemetry
                 (ts, factory_id, line_id, machine_id, state_desc, status, total_count, good_count,
                  reject_count, cycle_time_ms, power_kw, current_a, voltage_v, pf, temp_c, data_source,
@@ -370,7 +373,42 @@ def db_write_raw(item: Telemetry) -> bool:
                         %(voltage_l1_v)s, %(voltage_l2_v)s, %(voltage_l3_v)s,
                         %(current_l1_a)s, %(current_l2_a)s, %(current_l3_a)s, %(energy_kwh_total)s)
                 ON CONFLICT (factory_id, machine_id, ts) DO NOTHING
-            """, item.model_dump())
+            """, payload)
+            if cur.rowcount == 0:
+                existing = conn.execute(
+                    """
+                    SELECT state_desc, status, total_count, good_count, reject_count,
+                           power_kw, current_a, voltage_v, pf, temp_c, energy_kwh_total
+                    FROM telemetry
+                    WHERE factory_id = %s AND machine_id = %s AND ts = %s
+                    """,
+                    (item.factory_id, item.machine_id, item.ts),
+                ).fetchone()
+                is_exact = existing is not None and (
+                    existing["state_desc"] == item.state_desc
+                    and int(existing["status"]) == int(item.status)
+                    and int(existing["total_count"]) == int(item.total_count)
+                    and int(existing["good_count"]) == int(item.good_count)
+                    and int(existing["reject_count"]) == int(item.reject_count)
+                    and float(existing["power_kw"]) == float(item.power_kw)
+                    and existing["energy_kwh_total"] == item.energy_kwh_total
+                )
+                conflict_type = "EXACT_DUPLICATE" if is_exact else "PAYLOAD_CONFLICT"
+                conn.execute(
+                    """
+                    INSERT INTO telemetry_dedup_archive (
+                        original_id, factory_id, machine_id, ts, conflict_type, migration_ref, payload_json
+                    )
+                    VALUES (NULL, %s, %s, %s, %s, 'runtime_ingest', %s::jsonb)
+                    """,
+                    (
+                        item.factory_id,
+                        item.machine_id,
+                        item.ts,
+                        conflict_type,
+                        json.dumps(item.model_dump(mode="json")),
+                    ),
+                )
         return True
     except Exception:
         return False
@@ -991,10 +1029,12 @@ class OeeTargetUpdate(BaseModel):
 class DowntimeAnnotation(BaseModel):
     machine_id: str = Field(min_length=1, max_length=80)
     reason_code: str = Field(min_length=2, max_length=80)
-    duration_min: float = Field(default=15.0, ge=1.0, le=720.0)
+    duration_min: float = Field(default=15.0, ge=0.1, le=720.0)
     downtime_type: str = Field(default="UNPLANNED", pattern=r"^(PLANNED|UNPLANNED)$")
     work_order_code: str = Field(default="", max_length=60)
     event_key: str | None = Field(default=None, max_length=120)
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
     note: str = Field(default="", max_length=250)
 
 
@@ -1183,6 +1223,8 @@ async def annotate_downtime(
         downtime_type=payload.downtime_type,
         work_order_code=payload.work_order_code,
         event_key=payload.event_key,
+        started_at=payload.started_at,
+        ended_at=payload.ended_at,
     )
     entry = await asyncio.to_thread(
         audit.record,
@@ -1261,12 +1303,35 @@ def _compute_branch_oee_bundle(
     window_end: datetime | None = None,
     window_hours: float = 8.0,
     machine_id: str | None = None,
+    shift_code: str | None = None,
+    shift_date: date | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Compute real PostgreSQL time-series OEE & energy for a branch over [window_start, window_end]."""
-    we = window_end or datetime.now(timezone.utc)
-    ws = window_start or (we - timedelta(hours=max(window_hours, 0.05)))
+    """Compute real PostgreSQL time-series OEE & energy for a branch over [window_start, window_end] or a branch shift."""
     if not is_db_configured():
         return aggregate_plant_oee([]), {}
+
+    shift_ctx: dict[str, Any] | None = None
+    shift_planned_break_sec = 0.0
+    tz_name = repo.get_branch_timezone(branch_id)
+
+    if shift_code:
+        shift_row = repo.get_shift(shift_code, branch_id=branch_id)
+        if shift_row is None:
+            raise HTTPException(status_code=404, detail=f"Shift '{shift_code}' not found in your branch.")
+        target_date = shift_date or datetime.now(timezone.utc).date()
+        shift_win = resolve_shift_window(shift_row, target_date, tz_name)
+        ws = window_start or shift_win["window_start_utc"]
+        we = window_end or shift_win["window_end_utc"]
+        shift_planned_break_sec = compute_shift_break_overlap_sec(shift_win, ws, we)
+        shift_ctx = {
+            **shift_win,
+            "window_start_utc": shift_win["window_start_utc"].isoformat(),
+            "window_end_utc": shift_win["window_end_utc"].isoformat(),
+            "effective_planned_break_sec": round(shift_planned_break_sec, 1),
+        }
+    else:
+        we = window_end or datetime.now(timezone.utc)
+        ws = window_start or (we - timedelta(hours=max(window_hours, 0.05)))
 
     grouped = repo.load_telemetry_window(
         branch_id=branch_id,
@@ -1274,28 +1339,37 @@ def _compute_branch_oee_bundle(
         window_end=we,
         machine_id=machine_id,
     )
-    dt_sums = repo.sum_downtime_by_machine(branch_id=branch_id, window_start=ws, window_end=we)
+    dt_events = repo.load_downtime_events_window(
+        branch_id=branch_id,
+        window_start=ws,
+        window_end=we,
+        machine_id=machine_id,
+    )
     wos = repo.load_work_orders(branch_id=branch_id)
     default_cycle = float(runtime_settings["ideal_cycle_time_ms"])
+    now_utc = datetime.now(timezone.utc)
 
-    machine_ids = sorted(set(grouped.keys()) | ({machine_id} if machine_id else set()))
+    machine_ids = sorted(set(grouped.keys()) | set(dt_events.keys()) | ({machine_id} if machine_id else set()))
     per_machine: dict[str, dict[str, Any]] = {}
     for m_id in machine_ids:
         wo = wos.get(m_id)
         ideal_ms = float(wo["ideal_cycle_ms"]) if wo else default_cycle
-        dt_info = dt_sums.get(m_id, {"planned_sec": 0.0, "unplanned_sec": 0.0})
         per_machine[m_id] = compute_machine_timeseries_oee_and_energy(
             grouped.get(m_id, []),
             window_start=ws,
             window_end=we,
             ideal_cycle_time_ms=ideal_ms,
-            planned_downtime_sec=dt_info["planned_sec"],
-            unplanned_annotated_sec=dt_info["unplanned_sec"],
+            downtime_events=dt_events.get(m_id, []),
+            shift_planned_break_sec=shift_planned_break_sec,
+            reference_now=now_utc,
         )
 
     plant = aggregate_plant_oee(list(per_machine.values()))
     plant["window_start"] = ws.isoformat()
     plant["window_end"] = we.isoformat()
+    plant["branch_timezone"] = tz_name
+    if shift_ctx is not None:
+        plant["shift_context"] = shift_ctx
     return plant, per_machine
 
 
@@ -1305,6 +1379,8 @@ def oee_report_endpoint(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     machine_id: str | None = None,
+    shift_code: str | None = None,
+    shift_date: date | None = None,
     principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
 ) -> dict[str, Any]:
     eff_branch = principal.effective_branch()
@@ -1314,9 +1390,12 @@ def oee_report_endpoint(
         window_end=window_end,
         window_hours=window_hours,
         machine_id=machine_id,
+        shift_code=shift_code,
+        shift_date=shift_date,
     )
     return {
         "branch_id": eff_branch or "all",
+        "shift_context": plant.get("shift_context"),
         "plant": plant,
         "machines": per_machine,
     }
@@ -1735,6 +1814,8 @@ def _build_summary(
         qual_pct = plant_oee["quality_pct"]
         oee_pct = plant_oee["oee_pct"]
         reliability = plant_oee["data_reliability"]
+        provenance = plant_oee.get("data_provenance", "INSUFFICIENT_DATA")
+        energy_reliability = plant_oee.get("energy_reliability", "INSUFFICIENT_DATA")
         breakdown = plant_oee.get("audit_breakdown")
     else:
         oee_metrics = compute_oee_metrics(items)
@@ -1743,6 +1824,8 @@ def _build_summary(
         qual_pct = oee_metrics["quality_pct"]
         oee_pct = oee_metrics["oee_pct"]
         reliability = "SNAPSHOT_FALLBACK"
+        provenance = "DERIVED"
+        energy_reliability = "INSUFFICIENT_DATA"
         breakdown = None
     return {
         "machines": len(items),
@@ -1759,6 +1842,8 @@ def _build_summary(
         "quality_pct": qual_pct,
         "oee_estimate": oee_pct,
         "oee_reliability": reliability,
+        "data_provenance": provenance,
+        "energy_reliability": energy_reliability,
         "oee_breakdown": breakdown,
         "ideal_cycle_time_ms": runtime_settings["ideal_cycle_time_ms"],
         "samples": sum(counts.values()),
