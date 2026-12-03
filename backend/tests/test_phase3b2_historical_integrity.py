@@ -207,11 +207,12 @@ def test_phase3b2_telemetry_archive_reclassification_from_0010_and_idempotency()
             assert unv_reasons[ts_orphan] == "PRIMARY_ROW_MISSING"
             assert unv_reasons[ts_incomplete] == "INCOMPLETE_ARCHIVE_PAYLOAD"
 
-        # Test downgrade 0011 -> 0010 -> re-upgrade 0011 (idempotency & clean reversibility)
+        # Test downgrade 0013 -> 0010 -> re-upgrade head (append-only evidence preservation & idempotency!)
         _run_alembic(["downgrade", "0010_phase3b1_shift_breaks"], env, backend_dir)
         with psycopg.connect(test_url) as conn:
-            reverted = conn.execute("SELECT COUNT(*) FROM telemetry_dedup_archive WHERE conflict_type = 'EXACT_DUPLICATE'").fetchone()[0]
-            assert reverted == 24
+            # Proven archive classifications and audit records MUST NOT be deleted or reverted on downgrade!
+            preserved_audit = conn.execute("SELECT COUNT(*) FROM telemetry_dedup_reclassification_audit").fetchone()[0]
+            assert preserved_audit == 23
         _run_alembic(["upgrade", "head"], env, backend_dir)
         with psycopg.connect(test_url) as conn:
             audit_cnt = conn.execute("SELECT COUNT(*) FROM telemetry_dedup_reclassification_audit").fetchone()[0]

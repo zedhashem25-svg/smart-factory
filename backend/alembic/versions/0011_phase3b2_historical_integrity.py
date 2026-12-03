@@ -198,23 +198,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Safely reverses 0011 reclassification updates while preserving audit table schema.
+    """Append-only evidence-preserving downgrade policy (Phase 3B.3 Closure).
 
-    NOTE: Any historical `downtime_integrity_audit` rows from 0010 are preserved intact.
-    Only 0011-specific reclassification state is reverted so re-upgrading is clean and idempotent.
+    Audit evidence in `telemetry_dedup_reclassification_audit` and `downtime_integrity_audit`
+    is NEVER silently deleted on downgrade, and proven archive reclassifications are NOT
+    reverted to known-false labels (preventing archive/audit inconsistency).
+    Re-upgrading to 0011 is 100% idempotent via UNIQUE (archive_id, migration_ref).
     """
-    op.execute("""
-        UPDATE telemetry_dedup_archive a
-        SET conflict_type = r.previous_conflict_type
-        FROM telemetry_dedup_reclassification_audit r
-        WHERE a.archive_id = r.archive_id
-          AND r.migration_ref = '0011_phase3b2_historical_integrity'
-    """)
-    op.execute("""
-        DELETE FROM telemetry_dedup_reclassification_audit
-        WHERE migration_ref = '0011_phase3b2_historical_integrity'
-    """)
-    op.execute("""
-        DELETE FROM downtime_integrity_audit
-        WHERE migration_ref = '0011_phase3b2_historical_integrity'
-    """)
+    pass

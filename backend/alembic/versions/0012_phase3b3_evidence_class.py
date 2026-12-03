@@ -38,6 +38,12 @@ ALL_20_KEYS_SQL = """ARRAY[
 
 
 def upgrade() -> None:
+    # Ensure dedicated `missing_keys` column exists for fresh upgrades (separated from `diff_fields`)
+    op.execute("""
+        ALTER TABLE telemetry_dedup_reclassification_audit
+        ADD COLUMN IF NOT EXISTS missing_keys TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[]
+    """)
+
     # 1. Re-evaluate any archive row currently labeled EXACT_DUPLICATE or PAYLOAD_CONFLICT
     #    whose archived JSON payload is missing ANY of the 20 required evidence keys (or missing primary row) -> UNVERIFIABLE.
     op.execute(f"""
@@ -75,11 +81,11 @@ def upgrade() -> None:
         logged AS (
             INSERT INTO telemetry_dedup_reclassification_audit (
                 archive_id, factory_id, machine_id, ts,
-                previous_conflict_type, new_conflict_type, diff_fields, reason, migration_ref
+                previous_conflict_type, new_conflict_type, diff_fields, missing_keys, reason, migration_ref
             )
             SELECT
                 archive_id, factory_id, machine_id, ts,
-                prev_type, 'UNVERIFIABLE', missing_keys, reason, '0012_phase3b3_evidence_class'
+                prev_type, 'UNVERIFIABLE', ARRAY[]::TEXT[], missing_keys, reason, '0012_phase3b3_evidence_class'
             FROM unverifiable
             ON CONFLICT (archive_id, migration_ref) DO NOTHING
             RETURNING archive_id
@@ -114,19 +120,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Safely reverses 0012 reclassifications while preserving all prior 0010/0011 audit evidence."""
-    op.execute("""
-        UPDATE telemetry_dedup_archive a
-        SET conflict_type = r.previous_conflict_type
-        FROM telemetry_dedup_reclassification_audit r
-        WHERE a.archive_id = r.archive_id
-          AND r.migration_ref = '0012_phase3b3_evidence_class'
-    """)
-    op.execute("""
-        DELETE FROM telemetry_dedup_reclassification_audit
-        WHERE migration_ref = '0012_phase3b3_evidence_class'
-    """)
-    op.execute("""
-        DELETE FROM downtime_integrity_audit
-        WHERE migration_ref = '0012_phase3b3_evidence_class'
-    """)
+    """Append-only evidence-preserving downgrade policy (Phase 3B.3 Closure).
+
+    NEVER deletes rows from `telemetry_dedup_reclassification_audit` or `downtime_integrity_audit`
+    (preserving `HEURISTIC_SUPERSEDED_UNPROVEN` and all prior reclassification evidence), and
+    NEVER reverts proven archive classifications into an inconsistent state.
+    Re-upgrading to 0012 is 100% idempotent.
+    """
+    pass
