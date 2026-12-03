@@ -1,11 +1,12 @@
-"""Authentication, password hashing (scrypt), session lifecycle, and brute-force protection.
+"""Authentication, password hashing (scrypt), revocable sessions, and PostgreSQL rate limiting.
 
-Architecture:
-- Passwords hashed with OpenSSL scrypt (memory-hard KDF, 16-byte random salt, constant-time verify).
-- Revocable database-backed opaque session tokens (256-bit random, stored as SHA-256 hash only).
-- Delivered via HttpOnly SameSite=Lax cookie (`sf_session`) and optional `Authorization: Bearer`.
-- Sliding-window brute-force lockout per username (DB-backed) and per client IP (in-memory).
-- Zero hardcoded passwords or lab keys in source code.
+Phase 3A Closure Fixes:
+1. Login lockout transaction commits `failed_login_attempts` and `locked_until` BEFORE raising PermissionError.
+2. IP rate limiting is persisted in PostgreSQL (`login_rate_limits`), surviving multi-worker & restarts.
+3. First admin bootstrap uses a PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`)
+   for atomic single-winner execution under concurrent requests.
+4. Branch-scoped user listing and updates strictly enforce `branch_id` isolation.
+5. Database outages raise `DatabaseUnavailableError` (mapped to HTTP 503) rather than silent fallback.
 """
 from __future__ import annotations
 
@@ -13,14 +14,11 @@ import hashlib
 import hmac
 import os
 import secrets
-import threading
-import time
-from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from app.db import db_connection, is_db_configured
+from app.db import DatabaseUnavailableError, db_connection, is_db_configured
 
 SESSION_COOKIE_NAME = "sf_session"
 SESSION_TTL_HOURS = int(os.getenv("SESSION_TTL_HOURS", "12"))
@@ -29,10 +27,16 @@ LOCKOUT_MINUTES = int(os.getenv("LOCKOUT_MINUTES", "5"))
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 LOCAL_BRANCH_ID = os.getenv("LOCAL_BRANCH_ID", "f1")
 
+BOOTSTRAP_ADVISORY_LOCK_KEY = 73910421
+
 SCRYPT_N = 16384
 SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_DKLEN = 32
+
+
+class BootstrapAlreadyInitializedError(RuntimeError):
+    """Raised when bootstrap is attempted after an admin account already exists."""
 
 
 @dataclass(frozen=True)
@@ -86,46 +90,110 @@ def hash_session_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
-class IpRateLimiter:
-    """In-memory sliding window limiter to protect /auth/login from IP flooding."""
+class DatabaseIpRateLimiter:
+    """PostgreSQL-backed sliding-window IP rate limiter (multi-worker & restart safe)."""
 
     def __init__(self, max_attempts: int = 15, window_seconds: int = 300) -> None:
         self.max_attempts = max_attempts
         self.window_seconds = window_seconds
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
-        self._lock = threading.Lock()
 
-    def is_limited(self, ip: str) -> bool:
-        now = time.monotonic()
-        cutoff = now - self.window_seconds
-        with self._lock:
-            q = self._hits[ip]
-            while q and q[0] < cutoff:
-                q.popleft()
-            return len(q) >= self.max_attempts
+    def is_limited(self, ip: str, *, window_seconds: int | None = None, max_attempts: int | None = None) -> bool:
+        win = self.window_seconds if window_seconds is None else window_seconds
+        limit = self.max_attempts if max_attempts is None else max_attempts
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=win)
+        with db_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM login_rate_limits
+                WHERE ip_address = %s AND attempted_at >= %s
+                """,
+                (ip[:64], cutoff),
+            ).fetchone()
+            return int(row["cnt"]) >= limit
 
     def record_failure(self, ip: str) -> None:
-        now = time.monotonic()
-        with self._lock:
-            self._hits[ip].append(now)
+        prune_before = datetime.now(timezone.utc) - timedelta(seconds=max(self.window_seconds * 2, 600))
+        with db_connection(as_dict=False) as conn:
+            conn.execute(
+                "INSERT INTO login_rate_limits (ip_address, attempted_at) VALUES (%s, NOW())",
+                (ip[:64],),
+            )
+            conn.execute(
+                "DELETE FROM login_rate_limits WHERE attempted_at < %s",
+                (prune_before,),
+            )
 
     def clear(self, ip: str) -> None:
-        with self._lock:
-            self._hits.pop(ip, None)
+        with db_connection(as_dict=False) as conn:
+            conn.execute("DELETE FROM login_rate_limits WHERE ip_address = %s", (ip[:64],))
 
 
-login_ip_limiter = IpRateLimiter()
+login_ip_limiter = DatabaseIpRateLimiter()
 
 
 class AuthStore:
     """PostgreSQL-backed user & session store."""
 
     def has_any_users(self) -> bool:
-        if not is_db_configured():
-            return False
         with db_connection() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
             return int(row["cnt"]) > 0
+
+    def bootstrap_first_admin(
+        self,
+        *,
+        username: str,
+        full_name: str,
+        password: str,
+        branch_id: str = LOCAL_BRANCH_ID,
+        ip_address: str = "",
+        user_agent: str = "",
+    ) -> tuple[str, AuthenticatedUser, datetime]:
+        """Atomically create the first system_admin using a PostgreSQL advisory lock."""
+        uname = username.strip().lower()
+        pw_hash = hash_password(password)
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(hours=SESSION_TTL_HOURS)
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hash_session_token(raw_token)
+
+        with db_connection() as conn:
+            # Serialize concurrent bootstrap attempts across all workers/connections
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (BOOTSTRAP_ADVISORY_LOCK_KEY,))
+            cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+            if int(cnt_row["cnt"]) > 0:
+                raise BootstrapAlreadyInitializedError("System already initialized.")
+
+            user_row = conn.execute(
+                """
+                INSERT INTO users (username, full_name, role, password_hash, branch_id, scope, is_active)
+                VALUES (%s, %s, 'system_admin', %s, %s, 'branch', TRUE)
+                RETURNING id, username, full_name, role, branch_id, scope, is_active
+                """,
+                (uname, full_name.strip(), pw_hash, branch_id),
+            ).fetchone()
+
+            sess_row = conn.execute(
+                """
+                INSERT INTO user_sessions (token_hash, user_id, branch_id, ip_address, user_agent, expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (token_hash, user_row["id"], user_row["branch_id"], ip_address[:64], user_agent[:200], expires_at),
+            ).fetchone()
+
+            auth_user = AuthenticatedUser(
+                user_id=int(user_row["id"]),
+                username=str(user_row["username"]),
+                full_name=str(user_row["full_name"]),
+                role=str(user_row["role"]),
+                branch_id=str(user_row["branch_id"]),
+                scope=str(user_row["scope"]),
+                is_active=True,
+                session_id=int(sess_row["id"]),
+            )
+            return raw_token, auth_user, expires_at
 
     def create_user(
         self,
@@ -157,30 +225,53 @@ class AuthStore:
         init_pass = os.getenv("INITIAL_ADMIN_PASSWORD", "").strip()
         if not init_user or not init_pass or not is_db_configured():
             return False
-        if self.has_any_users():
+        try:
+            self.bootstrap_first_admin(
+                username=init_user,
+                full_name=os.getenv("INITIAL_ADMIN_FULLNAME", "System Administrator"),
+                password=init_pass,
+                branch_id=LOCAL_BRANCH_ID,
+            )
+            return True
+        except BootstrapAlreadyInitializedError:
             return False
-        self.create_user(
-            username=init_user,
-            full_name=os.getenv("INITIAL_ADMIN_FULLNAME", "System Administrator"),
-            role="system_admin",
-            password=init_pass,
-            branch_id=LOCAL_BRANCH_ID,
-            scope="branch",
-            is_active=True,
-        )
-        return True
 
-    def list_users(self) -> list[dict[str, Any]]:
+    def list_users(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:
         with db_connection() as conn:
-            rows = conn.execute(
+            if branch_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, username, full_name, role, branch_id, scope, is_active,
+                           failed_login_attempts, locked_until, created_at, updated_at
+                    FROM users
+                    WHERE branch_id = %s
+                    ORDER BY id ASC
+                    """,
+                    (branch_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, username, full_name, role, branch_id, scope, is_active,
+                           failed_login_attempts, locked_until, created_at, updated_at
+                    FROM users
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+            return [self._serialize_user(r) for r in rows]
+
+    def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        with db_connection() as conn:
+            row = conn.execute(
                 """
                 SELECT id, username, full_name, role, branch_id, scope, is_active,
                        failed_login_attempts, locked_until, created_at, updated_at
                 FROM users
-                ORDER BY id ASC
-                """
-            ).fetchall()
-            return [self._serialize_user(r) for r in rows]
+                WHERE id = %s
+                """,
+                (user_id,),
+            ).fetchone()
+            return self._serialize_user(row) if row else None
 
     def update_user(
         self,
@@ -192,6 +283,7 @@ class AuthStore:
         branch_id: str | None = None,
         scope: str | None = None,
         new_password: str | None = None,
+        required_branch_id: str | None = None,
     ) -> dict[str, Any] | None:
         fields: list[str] = []
         values: list[Any] = []
@@ -220,14 +312,18 @@ class AuthStore:
         if not fields:
             return None
         fields.append("updated_at = NOW()")
+        where_clause = "WHERE id = %s"
         values.append(user_id)
+        if required_branch_id is not None:
+            where_clause += " AND branch_id = %s"
+            values.append(required_branch_id)
 
         with db_connection() as conn:
             row = conn.execute(
                 f"""
                 UPDATE users
                 SET {', '.join(fields)}
-                WHERE id = %s
+                {where_clause}
                 RETURNING id, username, full_name, role, branch_id, scope, is_active,
                           failed_login_attempts, locked_until, created_at, updated_at
                 """,
@@ -235,7 +331,6 @@ class AuthStore:
             ).fetchone()
             if row is None:
                 return None
-            # Immediately revoke sessions if user is deactivated or password is reset
             if is_active is False or new_password is not None:
                 conn.execute(
                     "UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = %s AND revoked_at IS NULL",
@@ -251,9 +346,11 @@ class AuthStore:
         ip_address: str = "",
         user_agent: str = "",
     ) -> tuple[str, AuthenticatedUser, datetime]:
-        """Verify credentials, enforce lockout, and create a revocable DB session."""
+        """Verify credentials, commit failed-attempt lockout cleanly, and create a revocable DB session."""
         uname = username.strip().lower()
         now = datetime.now(timezone.utc)
+        failure_code: str | None = None
+        result: tuple[str, AuthenticatedUser, datetime] | None = None
 
         with db_connection() as conn:
             user = conn.execute(
@@ -267,17 +364,15 @@ class AuthStore:
             ).fetchone()
 
             if user is None:
-                raise PermissionError("INVALID_CREDENTIALS")
-
-            if not user["is_active"]:
-                raise PermissionError("ACCOUNT_DISABLED")
-
-            locked_until = user["locked_until"]
-            if locked_until is not None and locked_until > now:
-                raise PermissionError("ACCOUNT_LOCKED")
-
-            if not verify_password(password, user["password_hash"]):
-                attempts = int(user["failed_login_attempts"] or 0) + 1
+                failure_code = "INVALID_CREDENTIALS"
+            elif not user["is_active"]:
+                failure_code = "ACCOUNT_DISABLED"
+            elif user["locked_until"] is not None and user["locked_until"] > now:
+                failure_code = "ACCOUNT_LOCKED"
+            elif not verify_password(password, user["password_hash"]):
+                # If an old lock already expired, restart failure count from 1
+                prev_attempts = 0 if (user["locked_until"] is not None and user["locked_until"] <= now) else int(user["failed_login_attempts"] or 0)
+                attempts = prev_attempts + 1
                 new_lock = (now + timedelta(minutes=LOCKOUT_MINUTES)) if attempts >= MAX_FAILED_LOGINS else None
                 conn.execute(
                     """
@@ -287,77 +382,79 @@ class AuthStore:
                     """,
                     (attempts, new_lock, user["id"]),
                 )
-                raise PermissionError("ACCOUNT_LOCKED" if new_lock else "INVALID_CREDENTIALS")
+                # Exit `with db_connection()` normally so PostgreSQL COMMITS the lockout update!
+                failure_code = "ACCOUNT_LOCKED" if new_lock else "INVALID_CREDENTIALS"
+            else:
+                conn.execute(
+                    "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE id = %s",
+                    (user["id"],),
+                )
+                raw_token = secrets.token_urlsafe(32)
+                token_hash = hash_session_token(raw_token)
+                expires_at = now + timedelta(hours=SESSION_TTL_HOURS)
+                sess_row = conn.execute(
+                    """
+                    INSERT INTO user_sessions (token_hash, user_id, branch_id, ip_address, user_agent, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (token_hash, user["id"], user["branch_id"], ip_address[:64], user_agent[:200], expires_at),
+                ).fetchone()
 
-            # Valid credentials: reset lockout counters and mint session token
-            conn.execute(
-                "UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE id = %s",
-                (user["id"],),
-            )
-            raw_token = secrets.token_urlsafe(32)
-            token_hash = hash_session_token(raw_token)
-            expires_at = now + timedelta(hours=SESSION_TTL_HOURS)
-            sess_row = conn.execute(
-                """
-                INSERT INTO user_sessions (token_hash, user_id, branch_id, ip_address, user_agent, expires_at)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                RETURNING id
-                """,
-                (token_hash, user["id"], user["branch_id"], ip_address[:64], user_agent[:200], expires_at),
-            ).fetchone()
+                auth_user = AuthenticatedUser(
+                    user_id=int(user["id"]),
+                    username=str(user["username"]),
+                    full_name=str(user["full_name"]),
+                    role=str(user["role"]),
+                    branch_id=str(user["branch_id"]),
+                    scope=str(user["scope"]),
+                    is_active=True,
+                    session_id=int(sess_row["id"]),
+                )
+                result = (raw_token, auth_user, expires_at)
 
-            auth_user = AuthenticatedUser(
-                user_id=int(user["id"]),
-                username=str(user["username"]),
-                full_name=str(user["full_name"]),
-                role=str(user["role"]),
-                branch_id=str(user["branch_id"]),
-                scope=str(user["scope"]),
-                is_active=True,
-                session_id=int(sess_row["id"]),
-            )
-            return raw_token, auth_user, expires_at
+        if failure_code is not None:
+            raise PermissionError(failure_code)
+        assert result is not None
+        return result
 
     def resolve_session(self, raw_token: str | None) -> AuthenticatedUser | None:
-        if not raw_token or not is_db_configured():
+        if not raw_token:
             return None
         token_hash = hash_session_token(raw_token.strip())
         now = datetime.now(timezone.utc)
-        try:
-            with db_connection() as conn:
-                row = conn.execute(
-                    """
-                    SELECT s.id AS session_id, s.expires_at, s.revoked_at,
-                           u.id AS user_id, u.username, u.full_name, u.role,
-                           u.branch_id, u.scope, u.is_active
-                    FROM user_sessions s
-                    JOIN users u ON u.id = s.user_id
-                    WHERE s.token_hash = %s
-                    """,
-                    (token_hash,),
-                ).fetchone()
-                if row is None:
-                    return None
-                if row["revoked_at"] is not None or not row["is_active"] or row["expires_at"] <= now:
-                    return None
-                return AuthenticatedUser(
-                    user_id=int(row["user_id"]),
-                    username=str(row["username"]),
-                    full_name=str(row["full_name"]),
-                    role=str(row["role"]),
-                    branch_id=str(row["branch_id"]),
-                    scope=str(row["scope"]),
-                    is_active=True,
-                    session_id=int(row["session_id"]),
-                )
-        except Exception:
-            return None
+        with db_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT s.id AS session_id, s.expires_at, s.revoked_at,
+                       u.id AS user_id, u.username, u.full_name, u.role,
+                       u.branch_id, u.scope, u.is_active
+                FROM user_sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = %s
+                """,
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["revoked_at"] is not None or not row["is_active"] or row["expires_at"] <= now:
+                return None
+            return AuthenticatedUser(
+                user_id=int(row["user_id"]),
+                username=str(row["username"]),
+                full_name=str(row["full_name"]),
+                role=str(row["role"]),
+                branch_id=str(row["branch_id"]),
+                scope=str(row["scope"]),
+                is_active=True,
+                session_id=int(row["session_id"]),
+            )
 
     def revoke_session(self, raw_token: str | None) -> None:
-        if not raw_token or not is_db_configured():
+        if not raw_token:
             return
         token_hash = hash_session_token(raw_token.strip())
-        with db_connection() as conn:
+        with db_connection(as_dict=False) as conn:
             conn.execute(
                 "UPDATE user_sessions SET revoked_at = NOW() WHERE token_hash = %s AND revoked_at IS NULL",
                 (token_hash,),

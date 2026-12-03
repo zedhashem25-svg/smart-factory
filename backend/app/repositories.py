@@ -1,7 +1,9 @@
-"""PostgreSQL operational repositories for Phase 3A data persistence.
+"""PostgreSQL operational repositories with strict branch isolation and explicit DB error handling.
 
-Persists work orders, downtime events, CMMS work orders, control command logs,
-ERP connectors/sync logs, branches, and system settings across service restarts.
+Phase 3A Closure Guarantees:
+- Never swallows PostgreSQL operational/connection errors as empty lists or fake successes.
+- Differentiates between 'no records found' and 'database unavailable' (`DatabaseUnavailableError` -> HTTP 503).
+- Enforces `branch_id` filtering on all branch-scoped reads and updates.
 """
 from __future__ import annotations
 
@@ -10,33 +12,34 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.auth import LOCAL_BRANCH_ID
-from app.db import db_connection, is_db_configured
+from app.db import db_connection
 
 
 class OperationalRepository:
     """Transactional PostgreSQL persistence for core factory operational entities."""
 
     def get_setting(self, key: str, default: Any = None) -> Any:
-        if not is_db_configured():
-            return default
-        try:
-            with db_connection() as conn:
-                row = conn.execute("SELECT value_json FROM system_settings WHERE key = %s", (key,)).fetchone()
-                if row is None:
-                    return default
-                return json.loads(row["value_json"])
-        except Exception:
-            return default
-
-    def set_setting(self, key: str, value: Any, *, updated_by: str = "system", branch_id: str = LOCAL_BRANCH_ID) -> None:
-        if not is_db_configured():
-            return
         with db_connection() as conn:
+            row = conn.execute("SELECT value_json FROM system_settings WHERE key = %s", (key,)).fetchone()
+            if row is None:
+                return default
+            return json.loads(row["value_json"])
+
+    def set_setting(
+        self,
+        key: str,
+        value: Any,
+        *,
+        updated_by: str = "system",
+        branch_id: str = LOCAL_BRANCH_ID,
+    ) -> None:
+        with db_connection(as_dict=False) as conn:
             conn.execute(
                 """
                 INSERT INTO system_settings (key, branch_id, value_json, updated_by, updated_at)
                 VALUES (%s, %s, %s, %s, NOW())
                 ON CONFLICT (key) DO UPDATE SET
+                    branch_id = EXCLUDED.branch_id,
                     value_json = EXCLUDED.value_json,
                     updated_by = EXCLUDED.updated_by,
                     updated_at = NOW()
@@ -45,20 +48,24 @@ class OperationalRepository:
             )
 
     # ---------------- WORK ORDERS ----------------
-    def load_work_orders(self) -> dict[str, dict[str, Any]]:
-        if not is_db_configured():
-            return {}
-        try:
-            with db_connection() as conn:
+    def load_work_orders(self, *, branch_id: str | None = None) -> dict[str, dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM work_orders WHERE branch_id = %s ORDER BY machine_id ASC",
+                    (branch_id,),
+                ).fetchall()
+            else:
                 rows = conn.execute("SELECT * FROM work_orders ORDER BY machine_id ASC").fetchall()
-                return {str(r["machine_id"]): dict(r) for r in rows}
-        except Exception:
-            return {}
+            return {str(r["machine_id"]): dict(r) for r in rows}
+
+    def get_work_order(self, machine_id: str) -> dict[str, Any] | None:
+        with db_connection() as conn:
+            row = conn.execute("SELECT * FROM work_orders WHERE machine_id = %s", (machine_id,)).fetchone()
+            return dict(row) if row else None
 
     def upsert_work_order(self, wo: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> None:
-        if not is_db_configured():
-            return
-        with db_connection() as conn:
+        with db_connection(as_dict=False) as conn:
             conn.execute(
                 """
                 INSERT INTO work_orders (
@@ -93,11 +100,21 @@ class OperationalRepository:
             )
 
     # ---------------- DOWNTIME EVENTS ----------------
-    def load_downtime_events(self, limit: int = 100) -> list[dict[str, Any]]:
-        if not is_db_configured():
-            return []
-        try:
-            with db_connection() as conn:
+    def load_downtime_events(self, *, branch_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, ts, machine_id, state_desc, duration_min, reason_code,
+                           reason_label_ar, cost_loss_egp, note, actor, branch_id
+                    FROM downtime_events
+                    WHERE branch_id = %s
+                    ORDER BY ts DESC, id DESC
+                    LIMIT %s
+                    """,
+                    (branch_id, limit),
+                ).fetchall()
+            else:
                 rows = conn.execute(
                     """
                     SELECT id, ts, machine_id, state_desc, duration_min, reason_code,
@@ -108,19 +125,15 @@ class OperationalRepository:
                     """,
                     (limit,),
                 ).fetchall()
-                return [
-                    {
-                        **dict(r),
-                        "ts": r["ts"].isoformat() if hasattr(r["ts"], "isoformat") else str(r["ts"]),
-                    }
-                    for r in rows
-                ]
-        except Exception:
-            return []
+            return [
+                {
+                    **dict(r),
+                    "ts": r["ts"].isoformat() if hasattr(r["ts"], "isoformat") else str(r["ts"]),
+                }
+                for r in rows
+            ]
 
     def insert_downtime_event(self, ev: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
-        if not is_db_configured():
-            return ev
         with db_connection() as conn:
             row = conn.execute(
                 """
@@ -147,15 +160,26 @@ class OperationalRepository:
             return {
                 **ev,
                 "id": int(row["id"]),
+                "branch_id": branch_id,
                 "ts": row["ts"].isoformat() if hasattr(row["ts"], "isoformat") else str(row["ts"]),
             }
 
     # ---------------- CMMS WORK ORDERS ----------------
-    def load_cmms_orders(self) -> list[dict[str, Any]]:
-        if not is_db_configured():
-            return []
-        try:
-            with db_connection() as conn:
+    def load_cmms_orders(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, wo_number, machine_id, maintenance_type, priority,
+                           title_ar, title_en, assigned_tech, status, trigger_rule,
+                           estimated_cost_egp, spare_parts, scheduled_date, branch_id
+                    FROM cmms_work_orders
+                    WHERE branch_id = %s
+                    ORDER BY id DESC
+                    """,
+                    (branch_id,),
+                ).fetchall()
+            else:
                 rows = conn.execute(
                     """
                     SELECT id, wo_number, machine_id, maintenance_type, priority,
@@ -165,13 +189,23 @@ class OperationalRepository:
                     ORDER BY id DESC
                     """
                 ).fetchall()
-                return [dict(r) for r in rows]
-        except Exception:
-            return []
+            return [dict(r) for r in rows]
+
+    def get_cmms_order(self, order_id: int) -> dict[str, Any] | None:
+        with db_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT id, wo_number, machine_id, maintenance_type, priority,
+                       title_ar, title_en, assigned_tech, status, trigger_rule,
+                       estimated_cost_egp, spare_parts, scheduled_date, branch_id
+                FROM cmms_work_orders
+                WHERE id = %s
+                """,
+                (int(order_id),),
+            ).fetchone()
+            return dict(row) if row else None
 
     def insert_cmms_order(self, order: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
-        if not is_db_configured():
-            return order
         with db_connection() as conn:
             row = conn.execute(
                 """
@@ -199,31 +233,58 @@ class OperationalRepository:
                     branch_id,
                 ),
             ).fetchone()
-            return {**order, "id": int(row["id"])}
+            return {**order, "id": int(row["id"]), "branch_id": branch_id}
 
-    def update_cmms_status(self, order_id: int, new_status: str) -> dict[str, Any] | None:
-        if not is_db_configured():
-            return None
+    def update_cmms_status(
+        self,
+        order_id: int,
+        new_status: str,
+        *,
+        branch_id: str | None = None,
+    ) -> dict[str, Any] | None:
         with db_connection() as conn:
-            row = conn.execute(
-                """
-                UPDATE cmms_work_orders
-                SET status = %s
-                WHERE id = %s
-                RETURNING id, wo_number, machine_id, maintenance_type, priority,
-                          title_ar, title_en, assigned_tech, status, trigger_rule,
-                          estimated_cost_egp, spare_parts, scheduled_date
-                """,
-                (new_status.upper(), int(order_id)),
-            ).fetchone()
+            if branch_id is not None:
+                row = conn.execute(
+                    """
+                    UPDATE cmms_work_orders
+                    SET status = %s
+                    WHERE id = %s AND branch_id = %s
+                    RETURNING id, wo_number, machine_id, maintenance_type, priority,
+                              title_ar, title_en, assigned_tech, status, trigger_rule,
+                              estimated_cost_egp, spare_parts, scheduled_date, branch_id
+                    """,
+                    (new_status.upper(), int(order_id), branch_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    UPDATE cmms_work_orders
+                    SET status = %s
+                    WHERE id = %s
+                    RETURNING id, wo_number, machine_id, maintenance_type, priority,
+                              title_ar, title_en, assigned_tech, status, trigger_rule,
+                              estimated_cost_egp, spare_parts, scheduled_date, branch_id
+                    """,
+                    (new_status.upper(), int(order_id)),
+                ).fetchone()
             return dict(row) if row else None
 
     # ---------------- CONTROL COMMAND LOGS ----------------
-    def load_control_logs(self, limit: int = 60) -> list[dict[str, Any]]:
-        if not is_db_configured():
-            return []
-        try:
-            with db_connection() as conn:
+    def load_control_logs(self, *, branch_id: str | None = None, limit: int = 60) -> list[dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, ts, machine_id, command_type, target_parameter, requested_value,
+                           actor, role, status, interlock_check, branch_id
+                    FROM control_command_logs
+                    WHERE branch_id = %s
+                    ORDER BY ts DESC, id DESC
+                    LIMIT %s
+                    """,
+                    (branch_id, limit),
+                ).fetchall()
+            else:
                 rows = conn.execute(
                     """
                     SELECT id, ts, machine_id, command_type, target_parameter, requested_value,
@@ -234,16 +295,12 @@ class OperationalRepository:
                     """,
                     (limit,),
                 ).fetchall()
-                return [
-                    {**dict(r), "ts": r["ts"].isoformat() if hasattr(r["ts"], "isoformat") else str(r["ts"])}
-                    for r in rows
-                ]
-        except Exception:
-            return []
+            return [
+                {**dict(r), "ts": r["ts"].isoformat() if hasattr(r["ts"], "isoformat") else str(r["ts"])}
+                for r in rows
+            ]
 
     def insert_control_log(self, entry: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
-        if not is_db_configured():
-            return entry
         with db_connection() as conn:
             row = conn.execute(
                 """
@@ -270,30 +327,39 @@ class OperationalRepository:
             return {
                 **entry,
                 "id": int(row["id"]),
+                "branch_id": branch_id,
                 "ts": row["ts"].isoformat() if hasattr(row["ts"], "isoformat") else str(row["ts"]),
             }
 
     # ---------------- ERP CONNECTIONS & SYNC LOGS ----------------
-    def load_erp_connectors(self) -> list[dict[str, Any]]:
-        if not is_db_configured():
-            return []
-        try:
-            with db_connection() as conn:
+    def load_erp_connectors(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM erp_connections WHERE branch_id = %s ORDER BY conn_id ASC",
+                    (branch_id,),
+                ).fetchall()
+            else:
                 rows = conn.execute("SELECT * FROM erp_connections ORDER BY conn_id ASC").fetchall()
-                result = []
-                for r in rows:
-                    d = dict(r)
-                    d["field_mapping"] = json.loads(d.pop("field_mapping_json", "{}") or "{}")
-                    d["supported_entities"] = ["Production Orders", "Production Results", "Energy Costs", "Maintenance Orders"]
-                    result.append(d)
-                return result
-        except Exception:
-            return []
+            result = []
+            for r in rows:
+                d = dict(r)
+                d["field_mapping"] = json.loads(d.pop("field_mapping_json", "{}") or "{}")
+                d["supported_entities"] = ["Production Orders", "Production Results", "Energy Costs", "Maintenance Orders"]
+                result.append(d)
+            return result
+
+    def get_erp_connector(self, conn_id: str) -> dict[str, Any] | None:
+        with db_connection() as conn:
+            row = conn.execute("SELECT * FROM erp_connections WHERE conn_id = %s", (conn_id,)).fetchone()
+            if row is None:
+                return None
+            d = dict(row)
+            d["field_mapping"] = json.loads(d.pop("field_mapping_json", "{}") or "{}")
+            return d
 
     def upsert_erp_connector(self, conn_obj: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> None:
-        if not is_db_configured():
-            return
-        with db_connection() as conn:
+        with db_connection(as_dict=False) as conn:
             conn.execute(
                 """
                 INSERT INTO erp_connections (
@@ -332,11 +398,20 @@ class OperationalRepository:
                 ),
             )
 
-    def load_erp_sync_logs(self, limit: int = 60) -> list[dict[str, Any]]:
-        if not is_db_configured():
-            return []
-        try:
-            with db_connection() as conn:
+    def load_erp_sync_logs(self, *, branch_id: str | None = None, limit: int = 60) -> list[dict[str, Any]]:
+        with db_connection() as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT id, ts, conn_id, erp_type, direction, records_count, status, detail, branch_id
+                    FROM erp_sync_logs
+                    WHERE branch_id = %s
+                    ORDER BY ts DESC, id DESC
+                    LIMIT %s
+                    """,
+                    (branch_id, limit),
+                ).fetchall()
+            else:
                 rows = conn.execute(
                     """
                     SELECT id, ts, conn_id, erp_type, direction, records_count, status, detail, branch_id
@@ -346,16 +421,12 @@ class OperationalRepository:
                     """,
                     (limit,),
                 ).fetchall()
-                return [
-                    {**dict(r), "ts": r["ts"].isoformat() if hasattr(r["ts"], "isoformat") else str(r["ts"])}
-                    for r in rows
-                ]
-        except Exception:
-            return []
+            return [
+                {**dict(r), "ts": r["ts"].isoformat() if hasattr(r["ts"], "isoformat") else str(r["ts"])}
+                for r in rows
+            ]
 
     def insert_erp_sync_log(self, entry: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
-        if not is_db_configured():
-            return entry
         with db_connection() as conn:
             row = conn.execute(
                 """
@@ -377,5 +448,6 @@ class OperationalRepository:
             return {
                 **entry,
                 "id": int(row["id"]),
+                "branch_id": branch_id,
                 "ts": row["ts"].isoformat() if hasattr(row["ts"], "isoformat") else str(row["ts"]),
             }

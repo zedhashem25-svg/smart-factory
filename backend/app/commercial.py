@@ -194,17 +194,17 @@ class CommercialStore:
         if isinstance(acked, list):
             self.acknowledged_alerts = {str(a) for a in acked}
 
-    def acknowledge_alert(self, alert_id: str, *, actor: str = "system") -> None:
-        self.acknowledged_alerts.add(alert_id)
+    def acknowledge_alert(self, alert_id: str, *, actor: str = "system", branch_id: str = "f1") -> None:
+        key = f"acknowledged_alerts:{branch_id}"
         if self.repo is not None:
-            try:
-                self.repo.set_setting(
-                    "acknowledged_alerts",
-                    sorted(self.acknowledged_alerts),
-                    updated_by=actor,
-                )
-            except Exception:
-                pass
+            existing = self.repo.get_setting(key, [])
+            acked = set(existing) if isinstance(existing, list) else set()
+            acked.add(alert_id)
+            self.repo.set_setting(key, sorted(acked), updated_by=actor, branch_id=branch_id)
+            if branch_id == "f1":
+                self.acknowledged_alerts = acked
+            return
+        self.acknowledged_alerts.add(alert_id)
 
     def record_sample(self, item: Any) -> None:
         m_id = item.machine_id
@@ -247,6 +247,7 @@ class CommercialStore:
         note: str = "",
         actor: str = "operator-01",
         state_desc: str = "FAULT",
+        branch_id: str = "f1",
     ) -> dict[str, Any]:
         wo = self.work_orders.get(machine_id, DEFAULT_WORK_ORDERS["M-001"])
         hr_cost = float(wo.get("downtime_hour_cost_egp", 6500.0))
@@ -263,12 +264,11 @@ class CommercialStore:
             "cost_loss_egp": cost_loss,
             "note": note or "تم التوثيق من شاشة صالة الإنتاج",
             "actor": actor,
+            "branch_id": branch_id,
         }
         if self.repo is not None:
-            try:
-                entry = self.repo.insert_downtime_event(entry)
-            except Exception:
-                pass
+            # Do NOT swallow DB errors; fail fast with 503 if PostgreSQL is down
+            entry = self.repo.insert_downtime_event(entry, branch_id=branch_id)
         self._next_event_id = max(self._next_event_id + 1, int(entry["id"]) + 1)
         self.downtime_events.appendleft(entry)
         return entry
@@ -283,8 +283,9 @@ class CommercialStore:
         ideal_cycle_ms: float,
         unit_value_egp: float,
         downtime_hour_cost_egp: float,
+        branch_id: str = "f1",
     ) -> dict[str, Any]:
-        existing = self.work_orders.get(machine_id, dict(DEFAULT_WORK_ORDERS["M-001"]))
+        existing = dict(self.work_orders.get(machine_id, DEFAULT_WORK_ORDERS["M-001"]))
         existing.update({
             "machine_id": machine_id,
             "order_code": order_code,
@@ -293,22 +294,34 @@ class CommercialStore:
             "ideal_cycle_ms": max(float(ideal_cycle_ms), 500.0),
             "unit_value_egp": max(float(unit_value_egp), 0.1),
             "downtime_hour_cost_egp": max(float(downtime_hour_cost_egp), 100.0),
+            "branch_id": branch_id,
         })
-        self.work_orders[machine_id] = existing
         if self.repo is not None:
-            try:
-                self.repo.upsert_work_order(existing)
-            except Exception:
-                pass
+            # Persist first; if PostgreSQL is unavailable, raise DatabaseUnavailableError
+            self.repo.upsert_work_order(existing, branch_id=branch_id)
+        self.work_orders[machine_id] = existing
         return existing
 
     def build_commercial_snapshot(
         self,
         latest_machines: list[Any],
         oee_summary: dict[str, Any],
+        *,
+        branch_id: str | None = None,
     ) -> dict[str, Any]:
         enriched_machines: list[dict[str, Any]] = []
         active_alerts: list[dict[str, Any]] = []
+
+        if self.repo is not None:
+            branch_wos = self.repo.load_work_orders(branch_id=branch_id)
+            branch_dt = self.repo.load_downtime_events(branch_id=branch_id, limit=100)
+            acked_key = f"acknowledged_alerts:{branch_id or 'f1'}"
+            acked_raw = self.repo.get_setting(acked_key, [])
+            acked_set = set(acked_raw) if isinstance(acked_raw, list) else set()
+        else:
+            branch_wos = self.work_orders
+            branch_dt = list(self.downtime_events)
+            acked_set = self.acknowledged_alerts
 
         total_energy_kwh = 0.0
         total_idle_kwh = 0.0
@@ -320,7 +333,7 @@ class CommercialStore:
 
         for item in sorted(latest_machines, key=lambda x: x.machine_id):
             m_id = item.machine_id
-            wo = self.work_orders.get(m_id, DEFAULT_WORK_ORDERS.get(m_id, DEFAULT_WORK_ORDERS["M-001"]))
+            wo = branch_wos.get(m_id, DEFAULT_WORK_ORDERS.get(m_id, DEFAULT_WORK_ORDERS["M-001"]))
             ideal_ms = float(wo["ideal_cycle_ms"])
             target_qty = int(wo["target_qty"])
             unit_val = float(wo["unit_value_egp"])
@@ -409,7 +422,7 @@ class CommercialStore:
                     "title_ar": f"توقف عطل طارئ على {m_id} ({wo['machine_title_ar']})",
                     "detail_ar": f"الماكينة متوقفة عن الإنتاج؛ تكلفة ساعة التوقف المباشرة {hr_cost:,.0f} ج.م/ساعة.",
                     "impact_egp_hr": hr_cost,
-                    "acknowledged": alert_id in self.acknowledged_alerts,
+                    "acknowledged": alert_id in acked_set,
                 })
             elif state_upper == "DISCONNECTED" or item.status == -1:
                 alert_id = f"ALT-{m_id}-DISC"
@@ -422,7 +435,7 @@ class CommercialStore:
                     "title_ar": f"انقطاع اتصال البوابة/الـ PLC للماكينة {m_id}",
                     "detail_ar": "لم تصل قراءات منذ أكثر من 15 ثانية (Watchdog / LWT). البيانات محفوظة في طابور Store-and-Forward.",
                     "impact_egp_hr": hr_cost,
-                    "acknowledged": alert_id in self.acknowledged_alerts,
+                    "acknowledged": alert_id in acked_set,
                 })
             elif state_upper == "IDLE" and float(item.power_kw) >= 2.5:
                 alert_id = f"ALT-{m_id}-IDLE-PWR"
@@ -436,7 +449,7 @@ class CommercialStore:
                     "title_ar": f"هدر طاقة خمول على {m_id} بدون إنتاج ({item.power_kw:.1f} kW)",
                     "detail_ar": f"الماكينة في وضع خمول (IDLE) ولكن السخانات/المحركات تسحب {item.power_kw:.1f} كيلوواط بتكلفة مهدرة.",
                     "impact_egp_hr": round(hr_cost * 0.5 + idle_hr_egp, 1),
-                    "acknowledged": alert_id in self.acknowledged_alerts,
+                    "acknowledged": alert_id in acked_set,
                 })
 
             if float(item.temp_c) >= 63.0:
@@ -450,7 +463,7 @@ class CommercialStore:
                     "title_ar": f"ارتفاع حرارة {m_id} إلى {item.temp_c:.1f}°C",
                     "detail_ar": "تجاوز حد التحذير الحراري (63.0°C)؛ يُنصح بفحص دورة تبريد القالب/الزيت لمنع تلف الخامة.",
                     "impact_egp_hr": round(hr_cost * 0.25, 1),
-                    "acknowledged": alert_id in self.acknowledged_alerts,
+                    "acknowledged": alert_id in acked_set,
                 })
 
             if slowdown_pct >= 10.0:
@@ -464,14 +477,14 @@ class CommercialStore:
                     "title_ar": f"تباطؤ زمن الدورة على {m_id} بنسبة +{slowdown_pct}%",
                     "detail_ar": f"الزمن الفعلي {actual_ms:.0f}ms مقابل القياسي {ideal_ms:.0f}ms — تسبب في ضياع ~{lost_parts} قطعة بالوردية.",
                     "impact_egp_hr": round((3600.0 / (ideal_ms / 1000.0) - 3600.0 / (actual_ms / 1000.0)) * unit_val, 1),
-                    "acknowledged": alert_id in self.acknowledged_alerts,
+                    "acknowledged": alert_id in acked_set,
                 })
 
         # Downtime Pareto aggregation
         pareto_map: dict[str, dict[str, Any]] = {}
         total_downtime_min = 0.0
         total_downtime_loss_egp = 0.0
-        for ev in self.downtime_events:
+        for ev in branch_dt:
             code = ev["reason_code"]
             if code not in pareto_map:
                 pareto_map[code] = {
@@ -523,14 +536,20 @@ class CommercialStore:
             "machines": enriched_machines,
             "alerts": active_alerts,
             "downtime_pareto": pareto_list,
-            "downtime_events": list(self.downtime_events)[:15],
+            "downtime_events": branch_dt[:15],
             "reason_catalog": [
                 {"code": k, "label_ar": v} for k, v in DOWNTIME_REASON_CATALOG.items()
             ],
         }
 
-    def generate_shift_csv(self, latest_machines: list[Any], oee_summary: dict[str, Any]) -> str:
-        snap = self.build_commercial_snapshot(latest_machines, oee_summary)
+    def generate_shift_csv(
+        self,
+        latest_machines: list[Any],
+        oee_summary: dict[str, Any],
+        *,
+        branch_id: str | None = None,
+    ) -> str:
+        snap = self.build_commercial_snapshot(latest_machines, oee_summary, branch_id=branch_id)
         output = io.StringIO()
         # UTF-8 BOM so Microsoft Excel on Windows opens Arabic text cleanly
         output.write("\ufeff")

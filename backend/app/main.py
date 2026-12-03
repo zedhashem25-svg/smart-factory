@@ -21,10 +21,11 @@ from app.auth import (
     LOCAL_BRANCH_ID,
     SESSION_COOKIE_NAME,
     AuthStore,
+    BootstrapAlreadyInitializedError,
     login_ip_limiter,
 )
 from app.commercial import CommercialStore, calculate_factory_roi
-from app.db import db_connection, is_db_configured
+from app.db import DatabaseIntegrityError, DatabaseUnavailableError, db_connection, is_db_configured
 from app.enterprise import EnterpriseEngine
 from app.protocols import (
     ReadOnlyProtocolViolationError,
@@ -68,7 +69,17 @@ FLUSH_INTERVAL_SEC = float(os.getenv("FLUSH_INTERVAL_SEC", "5"))
 IDEAL_CYCLE_TIME_MS = float(os.getenv("IDEAL_CYCLE_TIME_MS", "4000.0"))
 PLC_STALE_TIMEOUT_SEC = float(os.getenv("PLC_STALE_TIMEOUT_SEC", "15.0"))
 
-app = FastAPI(title="Smart Factory On-Premises API", version="3.0.0-phase3a")
+app = FastAPI(title="Smart Factory On-Premises API", version="3.0.1-phase3a")
+
+
+@app.exception_handler(DatabaseUnavailableError)
+async def _handle_db_unavailable(_request: Request, _exc: DatabaseUnavailableError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database service temporarily unavailable. Operation was not saved."},
+    )
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -620,36 +631,31 @@ def auth_status() -> dict[str, Any]:
 
 @app.post("/api/v1/auth/bootstrap", status_code=201)
 def auth_bootstrap(payload: BootstrapAdminPayload, request: Request) -> JSONResponse:
-    if auth_store.has_any_users():
-        raise HTTPException(status_code=409, detail="System already initialized.")
-    try:
-        auth_store.create_user(
-            username=payload.username,
-            full_name=payload.full_name,
-            role="system_admin",
-            password=payload.password,
-            branch_id=LOCAL_BRANCH_ID,
-            scope="branch",
-            is_active=True,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="Unable to initialize admin account.") from exc
-
     ip = request.client.host if request.client else ""
     ua = request.headers.get("user-agent", "")
-    token, user, expires_at = auth_store.authenticate_and_create_session(
-        username=payload.username,
-        password=payload.password,
-        ip_address=ip,
-        user_agent=ua,
-    )
+    try:
+        token, user, expires_at = auth_store.bootstrap_first_admin(
+            username=payload.username,
+            full_name=payload.full_name,
+            password=payload.password,
+            branch_id=LOCAL_BRANCH_ID,
+            ip_address=ip,
+            user_agent=ua,
+        )
+    except BootstrapAlreadyInitializedError as exc:
+        raise HTTPException(status_code=409, detail="System already initialized.") from exc
+    except DatabaseIntegrityError as exc:
+        raise HTTPException(status_code=409, detail="Admin account already exists.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     audit.record(
         actor=user.username,
         role=user.role,
         action="auth:bootstrap",
         resource="users",
         outcome="ALLOWED",
-        detail="Initial system_admin account created",
+        detail="Initial system_admin account created atomically",
         branch_id=user.branch_id,
     )
     resp = JSONResponse(
@@ -821,7 +827,8 @@ def auth_change_password(
 def list_users_endpoint(
     principal: Principal = Depends(require_permission("user:manage", auth_store, audit)),
 ) -> dict[str, Any]:
-    return {"users": auth_store.list_users(), "roles": sorted(VALID_ROLES)}
+    branch_filter = principal.effective_branch()
+    return {"users": auth_store.list_users(branch_id=branch_filter), "roles": sorted(VALID_ROLES)}
 
 
 @app.post("/api/v1/users", status_code=201)
@@ -831,6 +838,20 @@ def create_user_endpoint(
 ) -> dict[str, Any]:
     if payload.role not in VALID_ROLES:
         raise HTTPException(status_code=400, detail=f"Invalid role. Allowed: {sorted(VALID_ROLES)}")
+    # Enforce branch isolation: branch-scoped admins cannot create users in other branches or global scope
+    eff_branch = principal.effective_branch()
+    if eff_branch is not None:
+        if payload.branch_id != eff_branch or payload.scope == "global":
+            audit.record(
+                actor=principal.actor,
+                role=principal.role,
+                action="user:create",
+                resource=f"branch/{payload.branch_id}",
+                outcome="DENIED_CROSS_BRANCH",
+                detail=f"Blocked cross-branch user creation for branch '{payload.branch_id}'",
+                branch_id=principal.branch_id,
+            )
+            raise HTTPException(status_code=403, detail="Forbidden: cannot create users outside your branch.")
     try:
         created = auth_store.create_user(
             username=payload.username,
@@ -840,7 +861,7 @@ def create_user_endpoint(
             branch_id=payload.branch_id,
             scope=payload.scope,
         )
-    except Exception as exc:
+    except DatabaseIntegrityError as exc:
         raise HTTPException(status_code=409, detail="Username already exists or invalid branch.") from exc
 
     audit.record(
@@ -865,6 +886,26 @@ def update_user_endpoint(
         raise HTTPException(status_code=400, detail=f"Invalid role. Allowed: {sorted(VALID_ROLES)}")
     if principal.user_id == user_id and payload.is_active is False:
         raise HTTPException(status_code=400, detail="Cannot deactivate your own active admin account.")
+
+    eff_branch = principal.effective_branch()
+    target_user = auth_store.get_user_by_id(user_id)
+    if target_user is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if eff_branch is not None:
+        if target_user["branch_id"] != eff_branch:
+            audit.record(
+                actor=principal.actor,
+                role=principal.role,
+                action="user:update",
+                resource=f"users/{user_id}",
+                outcome="DENIED_CROSS_BRANCH",
+                detail="Blocked cross-branch user modification",
+                branch_id=principal.branch_id,
+            )
+            raise HTTPException(status_code=403, detail="Forbidden: target user belongs to another branch.")
+        if (payload.branch_id is not None and payload.branch_id != eff_branch) or payload.scope == "global":
+            raise HTTPException(status_code=403, detail="Forbidden: cannot escalate user outside your branch.")
+
     updated = auth_store.update_user(
         user_id,
         full_name=payload.full_name,
@@ -873,6 +914,7 @@ def update_user_endpoint(
         branch_id=payload.branch_id,
         scope=payload.scope,
         new_password=payload.new_password,
+        required_branch_id=eff_branch,
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="User not found or no changes provided.")
@@ -1046,17 +1088,30 @@ async def update_oee_target(
     return {"updated": True, "ideal_cycle_time_ms": payload.ideal_cycle_time_ms, "audit": entry}
 
 
+def _scoped_latest_items(branch_id: str | None) -> list[Telemetry]:
+    apply_stale_watchdog()
+    items = list(latest.values())
+    if branch_id is not None:
+        return [it for it in items if it.factory_id == branch_id]
+    return items
+
+
 @app.post("/api/v1/downtime/annotate", status_code=201)
 async def annotate_downtime(
     payload: DowntimeAnnotation,
     principal: Principal = Depends(require_permission("downtime:annotate", auth_store, audit)),
 ) -> dict[str, Any]:
+    eff_branch = principal.effective_branch()
+    m_item = latest.get(payload.machine_id)
+    if eff_branch is not None and m_item is not None and m_item.factory_id != eff_branch:
+        raise HTTPException(status_code=403, detail="Forbidden: machine belongs to another branch.")
     event_entry = commercial.add_downtime_event(
         machine_id=payload.machine_id,
         reason_code=payload.reason_code,
         duration_min=payload.duration_min,
         note=payload.note,
         actor=principal.actor,
+        branch_id=principal.branch_id,
     )
     entry = await asyncio.to_thread(
         audit.record,
@@ -1066,6 +1121,7 @@ async def annotate_downtime(
         resource=f"machine/{payload.machine_id}",
         outcome="ALLOWED",
         detail=f"Reason={payload.reason_code} Duration={payload.duration_min}m Loss={event_entry['cost_loss_egp']} EGP Note={payload.note}",
+        branch_id=principal.branch_id,
     )
     return {"recorded": True, "downtime_event": event_entry, "audit": entry}
 
@@ -1076,6 +1132,10 @@ async def update_machine_work_order(
     payload: WorkOrderUpdatePayload,
     principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
 ) -> dict[str, Any]:
+    eff_branch = principal.effective_branch()
+    existing_wo = repo.get_work_order(machine_id)
+    if eff_branch is not None and existing_wo is not None and existing_wo.get("branch_id") != eff_branch:
+        raise HTTPException(status_code=403, detail="Forbidden: work order belongs to another branch.")
     updated = commercial.update_work_order(
         machine_id,
         order_code=payload.order_code,
@@ -1084,6 +1144,7 @@ async def update_machine_work_order(
         ideal_cycle_ms=payload.ideal_cycle_ms,
         unit_value_egp=payload.unit_value_egp,
         downtime_hour_cost_egp=payload.downtime_hour_cost_egp,
+        branch_id=principal.branch_id,
     )
     await asyncio.to_thread(
         audit.record,
@@ -1093,6 +1154,7 @@ async def update_machine_work_order(
         resource=f"work-orders/{machine_id}",
         outcome="ALLOWED",
         detail=f"Updated work order {payload.order_code} ({payload.product_name}) target={payload.target_qty}",
+        branch_id=principal.branch_id,
     )
     return {"updated": True, "work_order": updated}
 
@@ -1102,7 +1164,7 @@ async def acknowledge_alert(
     alert_id: str,
     principal: Principal = Depends(require_permission("alerts:ack", auth_store, audit)),
 ) -> dict[str, Any]:
-    commercial.acknowledge_alert(alert_id, actor=principal.actor)
+    commercial.acknowledge_alert(alert_id, actor=principal.actor, branch_id=principal.branch_id)
     await asyncio.to_thread(
         audit.record,
         actor=principal.actor,
@@ -1128,10 +1190,10 @@ def roi_calculator_endpoint(
 def commercial_dashboard_endpoint(
     principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
 ) -> dict[str, Any]:
-    apply_stale_watchdog()
-    items = list(latest.values())
-    oee_summary = _build_summary()
-    return commercial.build_commercial_snapshot(items, oee_summary)
+    eff_branch = principal.effective_branch()
+    items = _scoped_latest_items(eff_branch)
+    oee_summary = _build_summary(items)
+    return commercial.build_commercial_snapshot(items, oee_summary, branch_id=eff_branch)
 
 
 class CmmsCreatePayload(BaseModel):
@@ -1175,14 +1237,14 @@ class AiQueryPayload(BaseModel):
 def enterprise_suite_endpoint(
     principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
 ) -> dict[str, Any]:
-    apply_stale_watchdog()
-    items = list(latest.values())
-    oee_summary = _build_summary()
-    comm_snap = commercial.build_commercial_snapshot(items, oee_summary)
-    # Audit logs are strictly gated by audit:read permission (no RBAC leak!)
-    recent_audit = audit.recent(25) if principal.has_permission("audit:read") else []
+    eff_branch = principal.effective_branch()
+    items = _scoped_latest_items(eff_branch)
+    oee_summary = _build_summary(items)
+    comm_snap = commercial.build_commercial_snapshot(items, oee_summary, branch_id=eff_branch)
+    # Audit logs are strictly gated by audit:read AND scoped to user's branch
+    recent_audit = audit.recent(25, branch_id=eff_branch) if principal.has_permission("audit:read") else []
     health_snap = {**health(), "rbac_roles": sorted(ROLE_PERMISSIONS.keys())}
-    return enterprise.build_enterprise_payload(comm_snap, health_snap, recent_audit)
+    return enterprise.build_enterprise_payload(comm_snap, health_snap, recent_audit, branch_id=eff_branch)
 
 
 @app.post("/api/v1/cmms/work-orders", status_code=201)
@@ -1190,7 +1252,7 @@ async def create_cmms_work_order_endpoint(
     payload: CmmsCreatePayload,
     principal: Principal = Depends(require_permission("maintenance:log", auth_store, audit)),
 ) -> dict[str, Any]:
-    order = enterprise.create_cmms_order(payload.model_dump())
+    order = enterprise.create_cmms_order(payload.model_dump(), branch_id=principal.branch_id)
     await asyncio.to_thread(
         audit.record,
         actor=principal.actor,
@@ -1199,6 +1261,7 @@ async def create_cmms_work_order_endpoint(
         resource=f"cmms/{order['wo_number']}",
         outcome="ALLOWED",
         detail=f"Created CMMS {order['maintenance_type']} order for {order['machine_id']}: {order['title_ar']}",
+        branch_id=principal.branch_id,
     )
     return {"created": True, "work_order": order}
 
@@ -1209,7 +1272,13 @@ async def update_cmms_work_order_status_endpoint(
     payload: CmmsStatusUpdatePayload,
     principal: Principal = Depends(require_permission("maintenance:log", auth_store, audit)),
 ) -> dict[str, Any]:
-    updated = enterprise.update_cmms_status(order_id, payload.status)
+    eff_branch = principal.effective_branch()
+    existing = repo.get_cmms_order(order_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="CMMS work order not found")
+    if eff_branch is not None and existing.get("branch_id") != eff_branch:
+        raise HTTPException(status_code=403, detail="Forbidden: CMMS work order belongs to another branch.")
+    updated = enterprise.update_cmms_status(order_id, payload.status, branch_id=eff_branch)
     if updated is None:
         raise HTTPException(status_code=404, detail="CMMS work order not found")
     await asyncio.to_thread(
@@ -1220,6 +1289,7 @@ async def update_cmms_work_order_status_endpoint(
         resource=f"cmms/{updated['wo_number']}",
         outcome="ALLOWED",
         detail=f"Updated CMMS status to {updated['status']}",
+        branch_id=principal.branch_id,
     )
     return {"updated": True, "work_order": updated}
 
@@ -1229,7 +1299,12 @@ async def register_erp_connector_endpoint(
     payload: ErpConnectionPayload,
     principal: Principal = Depends(require_permission("erp:manage", auth_store, audit)),
 ) -> dict[str, Any]:
-    conn = enterprise.register_or_update_erp(payload.model_dump())
+    eff_branch = principal.effective_branch()
+    if payload.conn_id:
+        existing = repo.get_erp_connector(payload.conn_id)
+        if eff_branch is not None and existing is not None and existing.get("branch_id") != eff_branch:
+            raise HTTPException(status_code=403, detail="Forbidden: ERP connector belongs to another branch.")
+    conn = enterprise.register_or_update_erp(payload.model_dump(), branch_id=principal.branch_id)
     await asyncio.to_thread(
         audit.record,
         actor=principal.actor,
@@ -1238,6 +1313,7 @@ async def register_erp_connector_endpoint(
         resource=f"erp/{conn['conn_id']}",
         outcome="ALLOWED",
         detail=f"Configured Universal ERP connector {conn['erp_type']} ({conn['endpoint_url']})",
+        branch_id=principal.branch_id,
     )
     return {"configured": True, "connector": conn}
 
@@ -1247,8 +1323,11 @@ async def trigger_erp_sync_endpoint(
     conn_id: str,
     principal: Principal = Depends(require_permission("erp:manage", auth_store, audit)),
 ) -> dict[str, Any]:
+    eff_branch = principal.effective_branch()
     try:
-        log_entry = enterprise.trigger_erp_sync(conn_id, max(len(latest), 5))
+        log_entry = enterprise.trigger_erp_sync(conn_id, max(len(_scoped_latest_items(eff_branch)), 1), branch_id=eff_branch)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Forbidden: ERP connector belongs to another branch.") from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     await asyncio.to_thread(
@@ -1259,6 +1338,7 @@ async def trigger_erp_sync_endpoint(
         resource=f"erp/{conn_id}",
         outcome="ALLOWED",
         detail=log_entry["detail"],
+        branch_id=principal.branch_id,
     )
     return {"synced": True, "sync_log": log_entry}
 
@@ -1268,6 +1348,10 @@ async def execute_control_command_endpoint(
     payload: ControlCommandPayload,
     principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
 ) -> dict[str, Any]:
+    eff_branch = principal.effective_branch()
+    m_item = latest.get(payload.machine_id)
+    if eff_branch is not None and m_item is not None and m_item.factory_id != eff_branch:
+        raise HTTPException(status_code=403, detail="Forbidden: machine belongs to another branch.")
     result = enterprise.evaluate_control_command(
         machine_id=payload.machine_id,
         command_type=payload.command_type,
@@ -1275,6 +1359,7 @@ async def execute_control_command_endpoint(
         requested_value=payload.requested_value,
         actor=principal.actor,
         role=principal.role,
+        branch_id=principal.branch_id,
     )
     await asyncio.to_thread(
         audit.record,
@@ -1284,6 +1369,7 @@ async def execute_control_command_endpoint(
         resource=f"machine/{payload.machine_id}",
         outcome=result["status"],
         detail=result["interlock_check"],
+        branch_id=principal.branch_id,
     )
     return {"command": result}
 
@@ -1301,10 +1387,10 @@ def ask_ai_industrial_assistant_endpoint(
 def export_shift_csv(
     principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
 ) -> Response:
-    apply_stale_watchdog()
-    items = list(latest.values())
-    oee_summary = _build_summary()
-    csv_data = commercial.generate_shift_csv(items, oee_summary)
+    eff_branch = principal.effective_branch()
+    items = _scoped_latest_items(eff_branch)
+    oee_summary = _build_summary(items)
+    csv_data = commercial.generate_shift_csv(items, oee_summary, branch_id=eff_branch)
     return Response(
         content=csv_data.encode("utf-8"),
         media_type="text/csv; charset=utf-8",
@@ -1317,6 +1403,7 @@ async def get_audit_logs(
     limit: int = 50,
     principal: Principal = Depends(require_permission("audit:read", auth_store, audit)),
 ) -> dict[str, Any]:
+    eff_branch = principal.effective_branch()
     await asyncio.to_thread(
         audit.record,
         actor=principal.actor,
@@ -1325,9 +1412,10 @@ async def get_audit_logs(
         resource="audit_logs",
         outcome="ALLOWED",
         detail=f"Queried recent {limit} audit log entries",
+        branch_id=principal.branch_id,
     )
-    logs = await asyncio.to_thread(audit.recent, limit)
-    return {"actor": principal.actor, "role": principal.role, "count": len(logs), "logs": logs}
+    logs = await asyncio.to_thread(audit.recent, limit, branch_id=eff_branch)
+    return {"actor": principal.actor, "role": principal.role, "branch_id": principal.branch_id, "count": len(logs), "logs": logs}
 
 
 @app.get("/api/v1/rbac/roles")
@@ -1341,13 +1429,14 @@ def list_rbac_roles(
 def machines(
     principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
 ) -> list[dict[str, Any]]:
-    apply_stale_watchdog()
-    return [latest[key].model_dump(mode="json") for key in sorted(latest.keys())]
+    items = _scoped_latest_items(principal.effective_branch())
+    return [item.model_dump(mode="json") for item in sorted(items, key=lambda x: x.machine_id)]
 
 
-def _build_summary() -> dict[str, Any]:
-    apply_stale_watchdog()
-    items = list(latest.values())
+def _build_summary(items: list[Telemetry] | None = None) -> dict[str, Any]:
+    if items is None:
+        apply_stale_watchdog()
+        items = list(latest.values())
     running = sum(1 for item in items if item.state_desc.upper() == "RUNNING")
     faults = sum(1 for item in items if item.state_desc.upper() in {"FAULT", "ERROR"})
     idle = sum(1 for item in items if item.state_desc.upper() == "IDLE")
@@ -1381,13 +1470,17 @@ def _build_summary() -> dict[str, Any]:
 def summary(
     principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
 ) -> dict[str, Any]:
-    return _build_summary()
+    return _build_summary(_scoped_latest_items(principal.effective_branch()))
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     token = websocket.cookies.get(SESSION_COOKIE_NAME) or websocket.query_params.get("token")
-    user = auth_store.resolve_session(token)
+    try:
+        user = auth_store.resolve_session(token)
+    except DatabaseUnavailableError:
+        await websocket.close(code=1011)
+        return
     if user is None:
         await websocket.close(code=4401)
         return

@@ -662,10 +662,24 @@ class EnterpriseEngine:
         commercial_snap: dict[str, Any],
         health_info: dict[str, Any],
         audit_logs: list[dict[str, Any]],
+        *,
+        branch_id: str | None = None,
     ) -> dict[str, Any]:
         db_stats = self._query_db_history_stats()
         machines = commercial_snap.get("machines", [])
         now_utc = datetime.now(timezone.utc)
+
+        if self.repo is not None:
+            scoped_cmms = self.repo.load_cmms_orders(branch_id=branch_id)
+            scoped_ctrl = self.repo.load_control_logs(branch_id=branch_id, limit=60)
+            db_erps = self.repo.load_erp_connectors(branch_id=branch_id)
+            scoped_sync = self.repo.load_erp_sync_logs(branch_id=branch_id, limit=60)
+            scoped_erps = db_erps if branch_id not in (None, "f1") else (db_erps or self.erp_connectors)
+        else:
+            scoped_cmms = self.cmms_orders
+            scoped_ctrl = list(self.control_command_logs)
+            scoped_erps = self.erp_connectors
+            scoped_sync = list(self.erp_sync_logs)
 
         # Enrich machines with Profile, Data Quality status, 3-phase electrical parameters, and MTBF/MTTR
         enterprise_machines: list[dict[str, Any]] = []
@@ -819,12 +833,12 @@ class EnterpriseEngine:
                 "utilities": utilities_status,
             },
             "cmms": {
-                "work_orders": self.cmms_orders,
+                "work_orders": scoped_cmms,
                 "spare_parts": SPARE_PARTS_INVENTORY,
                 "summary": {
-                    "open_orders": sum(1 for w in self.cmms_orders if w["status"] in {"OPEN", "IN_PROGRESS"}),
-                    "completed_orders": sum(1 for w in self.cmms_orders if w["status"] == "COMPLETED"),
-                    "total_maintenance_cost_egp": round(sum(float(w["estimated_cost_egp"]) for w in self.cmms_orders), 0),
+                    "open_orders": sum(1 for w in scoped_cmms if w["status"] in {"OPEN", "IN_PROGRESS"}),
+                    "completed_orders": sum(1 for w in scoped_cmms if w["status"] == "COMPLETED"),
+                    "total_maintenance_cost_egp": round(sum(float(w["estimated_cost_egp"]) for w in scoped_cmms), 0),
                     "avg_plant_mtbf_hours": round(
                         sum(m["history_stats"]["mtbf_hours"] for m in enterprise_machines) / max(len(enterprise_machines), 1), 1
                     ),
@@ -833,7 +847,7 @@ class EnterpriseEngine:
                     ),
                 },
             },
-            "assets": self.assets,
+            "assets": [a for a in self.assets if branch_id is None or a.get("factory_id") == branch_id],
             "alarms_center": {
                 "active_alarms": commercial_snap["alerts"],
                 "alarm_rules": self.alarm_rules,
@@ -846,11 +860,11 @@ class EnterpriseEngine:
                 "global_interlock_mode": "STRICT_READ_ONLY_ENFORCED",
                 "plc_write_enabled": False,
                 "safety_standard": "IEC 62443 / Non-Invasive OT Read-Only Boundary",
-                "command_logs": list(self.control_command_logs),
+                "command_logs": scoped_ctrl,
             },
             "integrations": {
-                "erp_connectors": self.erp_connectors,
-                "sync_logs": list(self.erp_sync_logs),
+                "erp_connectors": scoped_erps,
+                "sync_logs": scoped_sync,
                 "standalone_mode": True,
             },
             "ai_assistant": ai_insights,
@@ -998,7 +1012,7 @@ class EnterpriseEngine:
             "safety_notice": "تحليل استشاري مبني على قراءات حقيقية — لا يقوم المساعد الذكي بإرسال أي أوامر تحكم للماكينات.",
         }
 
-    def create_cmms_order(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_cmms_order(self, payload: dict[str, Any], *, branch_id: str = "f1") -> dict[str, Any]:
         new_order = {
             "id": self._next_cmms_id,
             "wo_number": f"CMMS-2026-0{self._next_cmms_id - 99}",
@@ -1013,55 +1027,42 @@ class EnterpriseEngine:
             "estimated_cost_egp": float(payload.get("estimated_cost_egp") or 1200.0),
             "spare_parts": payload.get("spare_parts", ""),
             "scheduled_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            "branch_id": branch_id,
             "checklist": ["فحص العطل ميدانياً", "تطبيق إجراءات العزل LOTO", "توثيق قطع الغيار المستهلكة"],
         }
         if self.repo is not None:
-            try:
-                new_order = self.repo.insert_cmms_order(new_order)
-            except Exception:
-                pass
+            new_order = self.repo.insert_cmms_order(new_order, branch_id=branch_id)
         self._next_cmms_id = max(self._next_cmms_id + 1, int(new_order["id"]) + 1)
         self.cmms_orders.insert(0, new_order)
         return new_order
 
-    def update_cmms_status(self, order_id: int, new_status: str) -> dict[str, Any] | None:
+    def update_cmms_status(
+        self,
+        order_id: int,
+        new_status: str,
+        *,
+        branch_id: str | None = None,
+    ) -> dict[str, Any] | None:
         if self.repo is not None:
-            try:
-                db_updated = self.repo.update_cmms_status(order_id, new_status)
-                if db_updated is not None:
-                    for order in self.cmms_orders:
-                        if int(order["id"]) == int(order_id):
-                            order["status"] = db_updated["status"]
-                            return order
-                    self.cmms_orders.insert(0, db_updated)
+            db_updated = self.repo.update_cmms_status(order_id, new_status, branch_id=branch_id)
+            if db_updated is None:
+                return None
+            for order in self.cmms_orders:
+                if int(order["id"]) == int(order_id):
+                    order["status"] = db_updated["status"]
                     return db_updated
-            except Exception:
-                pass
+            self.cmms_orders.insert(0, db_updated)
+            return db_updated
         for order in self.cmms_orders:
             if int(order["id"]) == int(order_id):
+                if branch_id is not None and order.get("branch_id", "f1") != branch_id:
+                    return None
                 order["status"] = new_status.upper()
                 return order
         return None
 
-    def register_or_update_erp(self, payload: dict[str, Any]) -> dict[str, Any]:
-        conn_id = payload.get("conn_id") or f"erp-custom-{len(self.erp_connectors) + 1}"
-        for conn in self.erp_connectors:
-            if conn["conn_id"] == conn_id:
-                conn.update({
-                    "display_name": payload.get("display_name", conn["display_name"]),
-                    "endpoint_url": payload.get("endpoint_url", conn["endpoint_url"]),
-                    "auth_mode": payload.get("auth_mode", conn["auth_mode"]),
-                    "sync_schedule": payload.get("sync_schedule", conn["sync_schedule"]),
-                    "enabled": bool(payload.get("enabled", True)),
-                    "status": "CONFIGURED_READY" if payload.get("enabled", True) else "STANDBY_READY",
-                })
-                if self.repo is not None:
-                    try:
-                        self.repo.upsert_erp_connector(conn)
-                    except Exception:
-                        pass
-                return conn
-
+    def register_or_update_erp(self, payload: dict[str, Any], *, branch_id: str = "f1") -> dict[str, Any]:
+        conn_id = payload.get("conn_id") or f"erp-{branch_id}-{len(self.erp_connectors) + 1}"
         new_conn = {
             "conn_id": conn_id,
             "erp_type": payload.get("erp_type", "Custom ERP"),
@@ -1070,8 +1071,8 @@ class EnterpriseEngine:
             "endpoint_url": payload.get("endpoint_url", "https://erp.factory.local/api/v1"),
             "auth_mode": payload.get("auth_mode", "OAuth2 / API Key"),
             "sync_schedule": payload.get("sync_schedule", "Every 15 Minutes"),
-            "enabled": True,
-            "status": "CONFIGURED_READY",
+            "enabled": bool(payload.get("enabled", True)),
+            "status": "CONFIGURED_READY" if payload.get("enabled", True) else "STANDBY_READY",
             "supported_entities": ["Production Orders", "Production Results", "Energy Costs", "Maintenance Orders"],
             "field_mapping": payload.get("field_mapping") or {
                 "order_code": "work_order_id",
@@ -1081,20 +1082,31 @@ class EnterpriseEngine:
             },
             "last_sync_at": datetime.now(timezone.utc).isoformat(),
             "last_sync_result": "Connector registered cleanly without restarting core telemetry pipeline",
+            "branch_id": branch_id,
         }
-        self.erp_connectors.append(new_conn)
         if self.repo is not None:
-            try:
-                self.repo.upsert_erp_connector(new_conn)
-            except Exception:
-                pass
+            self.repo.upsert_erp_connector(new_conn, branch_id=branch_id)
+        for idx, existing in enumerate(self.erp_connectors):
+            if existing["conn_id"] == conn_id:
+                self.erp_connectors[idx] = new_conn
+                return new_conn
+        self.erp_connectors.append(new_conn)
         return new_conn
 
-    def trigger_erp_sync(self, conn_id: str, machines_count: int) -> dict[str, Any]:
-        target = next((c for c in self.erp_connectors if c["conn_id"] == conn_id), None)
+    def trigger_erp_sync(self, conn_id: str, machines_count: int, *, branch_id: str | None = None) -> dict[str, Any]:
+        target = None
+        if self.repo is not None:
+            target = self.repo.get_erp_connector(conn_id)
+            if target is not None and branch_id is not None and target.get("branch_id") != branch_id:
+                raise PermissionError("CROSS_BRANCH_DENIED")
+        if target is None:
+            target = next((c for c in self.erp_connectors if c["conn_id"] == conn_id), None)
+            if target is not None and branch_id is not None and target.get("branch_id", "f1") != branch_id:
+                raise PermissionError("CROSS_BRANCH_DENIED")
         now_iso = datetime.now(timezone.utc).isoformat()
         if target is None:
             raise KeyError(f"ERP connection '{conn_id}' not found")
+        eff_branch = target.get("branch_id", branch_id or "f1")
         target["last_sync_at"] = now_iso
         if target["status"] == "NOT_CONFIGURED" and not target["enabled"]:
             log_entry = {
@@ -1106,6 +1118,7 @@ class EnterpriseEngine:
                 "records_count": 0,
                 "status": "SKIPPED_NOT_CONFIGURED",
                 "detail": f"{target['erp_type']} endpoint is not configured yet. Plant monitoring & MQTT pipeline continue unaffected.",
+                "branch_id": eff_branch,
             }
             target["last_sync_result"] = log_entry["detail"]
         else:
@@ -1118,15 +1131,13 @@ class EnterpriseEngine:
                 "records_count": machines_count,
                 "status": "SUCCESS",
                 "detail": f"Synchronized {machines_count} production & energy records using standardized {target['erp_type']} field mapping.",
+                "branch_id": eff_branch,
             }
             target["last_sync_result"] = log_entry["detail"]
             target["status"] = "ACTIVE_SYNCED"
         if self.repo is not None:
-            try:
-                self.repo.upsert_erp_connector(target)
-                log_entry = self.repo.insert_erp_sync_log(log_entry)
-            except Exception:
-                pass
+            self.repo.upsert_erp_connector(target, branch_id=eff_branch)
+            log_entry = self.repo.insert_erp_sync_log(log_entry, branch_id=eff_branch)
         self._next_sync_id = max(self._next_sync_id + 1, int(log_entry["id"]) + 1)
         self.erp_sync_logs.appendleft(log_entry)
         return log_entry
@@ -1140,11 +1151,11 @@ class EnterpriseEngine:
         requested_value: str,
         actor: str,
         role: str,
+        branch_id: str = "f1",
     ) -> dict[str, Any]:
         """Enforce strict PLC safety interlocks on any control center command request."""
         now_iso = datetime.now(timezone.utc).isoformat()
         prof = MACHINE_PROFILES_CATALOG.get(machine_id, MACHINE_PROFILES_CATALOG["M-001"])
-        # Hardware/PLC write commands (START/STOP/ACTUATE) are blocked by the Read-Only Safety Interlock
         if command_type.upper() in {"PLC_START", "PLC_STOP", "PLC_WRITE_REGISTER", "OVERRIDE_INTERLOCK"}:
             status = "BLOCKED_BY_SAFETY_INTERLOCK"
             interlock_msg = (
@@ -1152,7 +1163,6 @@ class EnterpriseEngine:
                 "MONITORING_ONLY. Direct PLC actuation is blocked to protect operator & tooling safety."
             )
         else:
-            # Advisory / MES Target Setpoint update (stored in platform DB, not written to PLC registers)
             status = "ACKNOWLEDGED_MES_SETPOINT"
             interlock_msg = "Approved MES Supervisory Setpoint logged in PostgreSQL (Zero PLC register write)."
 
@@ -1167,12 +1177,10 @@ class EnterpriseEngine:
             "role": role,
             "status": status,
             "interlock_check": interlock_msg,
+            "branch_id": branch_id,
         }
         if self.repo is not None:
-            try:
-                entry = self.repo.insert_control_log(entry)
-            except Exception:
-                pass
+            entry = self.repo.insert_control_log(entry, branch_id=branch_id)
         self._next_cmd_id = max(self._next_cmd_id + 1, int(entry["id"]) + 1)
         self.control_command_logs.appendleft(entry)
         return entry

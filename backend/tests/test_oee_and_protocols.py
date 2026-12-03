@@ -32,16 +32,19 @@ def _bearer(token: str) -> dict[str, str]:
 
 @pytest.fixture(scope="module")
 def role_tokens() -> dict[str, str]:
-    """Ensure test users exist in PostgreSQL (if configured) and return live Bearer tokens."""
+    """Create temporary test users in PostgreSQL, yield live Bearer tokens, and clean up afterwards."""
     if not is_db_configured():
         pytest.skip("DATABASE_URL not configured for integration tests")
 
+    from app.db import db_connection
+
     suffix = secrets.token_hex(4)
     tokens: dict[str, str] = {}
+    created_ids: list[int] = []
     for role in ("operator", "maintenance_tech", "production_eng", "plant_manager", "system_admin"):
         uname = f"test_{role}_{suffix}"
         pw = f"TestPass!{suffix}99"
-        auth_store.create_user(
+        u = auth_store.create_user(
             username=uname,
             full_name=f"Test {role}",
             role=role,
@@ -50,6 +53,7 @@ def role_tokens() -> dict[str, str]:
             scope="branch",
             is_active=True,
         )
+        created_ids.append(u["id"])
         raw_token, _, _ = auth_store.authenticate_and_create_session(
             username=uname,
             password=pw,
@@ -57,7 +61,12 @@ def role_tokens() -> dict[str, str]:
             user_agent="pytest",
         )
         tokens[role] = raw_token
-    return tokens
+    try:
+        yield tokens
+    finally:
+        with db_connection(as_dict=False) as conn:
+            for uid in created_ids:
+                conn.execute("DELETE FROM users WHERE id = %s", (uid,))
 
 
 def test_password_hashing_scrypt_roundtrip() -> None:
@@ -163,37 +172,43 @@ def test_login_logout_csrf_and_lockout_lifecycle() -> None:
     suffix = secrets.token_hex(4)
     uname = f"lifecycle_{suffix}"
     pw = f"ValidPass!{suffix}1"
-    auth_store.create_user(username=uname, full_name="Lifecycle User", role="operator", password=pw)
+    created = auth_store.create_user(username=uname, full_name="Lifecycle User", role="operator", password=pw)
 
-    # 1. Invalid password -> 401
-    bad = client.post("/api/v1/auth/login", json={"username": uname, "password": "wrong"})
-    assert bad.status_code == 401
+    try:
+        # 1. Invalid password -> 401
+        bad = client.post("/api/v1/auth/login", json={"username": uname, "password": "wrong"})
+        assert bad.status_code == 401
 
-    # 2. Valid login -> sets HttpOnly cookie
-    login_ip_limiter.clear("testclient")
-    ok = client.post("/api/v1/auth/login", json={"username": uname, "password": pw})
-    assert ok.status_code == 200
-    assert ok.json()["user"]["username"] == uname
-    assert "sf_session" in ok.cookies
+        # 2. Valid login -> sets HttpOnly cookie
+        login_ip_limiter.clear("testclient")
+        ok = client.post("/api/v1/auth/login", json={"username": uname, "password": pw})
+        assert ok.status_code == 200
+        assert ok.json()["user"]["username"] == uname
+        assert "sf_session" in ok.cookies
 
-    # 3. Authenticated GET works with cookie
-    me = client.get("/api/v1/auth/me")
-    assert me.status_code == 200
-    assert me.json()["user"]["role"] == "operator"
+        # 3. Authenticated GET works with cookie
+        me = client.get("/api/v1/auth/me")
+        assert me.status_code == 200
+        assert me.json()["user"]["role"] == "operator"
 
-    # 4. Cookie-authenticated POST WITHOUT CSRF header -> 403
-    csrf_fail = client.post("/api/v1/alerts/ALT-TEST-1/ack")
-    assert csrf_fail.status_code == 403
+        # 4. Cookie-authenticated POST WITHOUT CSRF header -> 403
+        csrf_fail = client.post("/api/v1/alerts/ALT-TEST-1/ack")
+        assert csrf_fail.status_code == 403
 
-    # 5. Cookie-authenticated POST WITH CSRF header -> 200
-    csrf_ok = client.post("/api/v1/alerts/ALT-TEST-1/ack", headers={"X-Requested-With": "SmartFactory"})
-    assert csrf_ok.status_code == 200
+        # 5. Cookie-authenticated POST WITH CSRF header -> 200
+        csrf_ok = client.post("/api/v1/alerts/ALT-TEST-1/ack", headers={"X-Requested-With": "SmartFactory"})
+        assert csrf_ok.status_code == 200
 
-    # 6. Logout revokes session -> subsequent /me returns 401
-    lo = client.post("/api/v1/auth/logout", headers={"X-Requested-With": "SmartFactory"})
-    assert lo.status_code == 200
-    after = client.get("/api/v1/auth/me")
-    assert after.status_code == 401
+        # 6. Logout revokes session -> subsequent /me returns 401
+        lo = client.post("/api/v1/auth/logout", headers={"X-Requested-With": "SmartFactory"})
+        assert lo.status_code == 200
+        after = client.get("/api/v1/auth/me")
+        assert after.status_code == 401
+    finally:
+        from app.db import db_connection
+        login_ip_limiter.clear("testclient")
+        with db_connection(as_dict=False) as conn:
+            conn.execute("DELETE FROM users WHERE id = %s", (created["id"],))
 
 
 def test_rbac_matrix_and_audit_leak_closed(role_tokens: dict[str, str]) -> None:

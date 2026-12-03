@@ -79,6 +79,10 @@ class Principal:
     def has_permission(self, permission: str) -> bool:
         return permission in ROLE_PERMISSIONS.get(self.role, set())
 
+    def effective_branch(self) -> str | None:
+        """Return branch_id filter for branch-scoped users, or None for global-scope users."""
+        return None if self.scope == "global" else self.branch_id
+
 
 class AuditTrail:
     """Persistent PostgreSQL + bounded in-memory fallback audit log."""
@@ -123,31 +127,37 @@ class AuditTrail:
                 pass
         return entry
 
-    def recent(self, limit: int = 50) -> list[dict[str, Any]]:
+    def recent(self, limit: int = 50, *, branch_id: str | None = None) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 200))
-        if is_db_configured():
-            try:
-                with db_connection(timeout=2, as_dict=True) as conn:
-                    rows = conn.execute(
-                        """
-                        SELECT ts, actor, role, action, resource, outcome, detail, branch_id
-                        FROM audit_logs
-                        ORDER BY ts DESC, id DESC
-                        LIMIT %s
-                        """,
-                        (limit,),
-                    ).fetchall()
-                    if rows:
-                        return [
-                            {
-                                **row,
-                                "ts": row["ts"].isoformat() if hasattr(row["ts"], "isoformat") else str(row["ts"]),
-                            }
-                            for row in rows
-                        ]
-            except Exception:
-                pass
-        return list(self._memory)[:limit]
+        with db_connection(timeout=2, as_dict=True) as conn:
+            if branch_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT ts, actor, role, action, resource, outcome, detail, branch_id
+                    FROM audit_logs
+                    WHERE branch_id = %s
+                    ORDER BY ts DESC, id DESC
+                    LIMIT %s
+                    """,
+                    (branch_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ts, actor, role, action, resource, outcome, detail, branch_id
+                    FROM audit_logs
+                    ORDER BY ts DESC, id DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [
+                {
+                    **row,
+                    "ts": row["ts"].isoformat() if hasattr(row["ts"], "isoformat") else str(row["ts"]),
+                }
+                for row in rows
+            ]
 
 
 def extract_session_token(
