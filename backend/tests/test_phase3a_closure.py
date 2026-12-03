@@ -173,21 +173,26 @@ def test_branch_data_isolation_across_two_branches() -> None:
         cmms_f2_update_f1 = client.put(f"/api/v1/cmms/work-orders/{cmms_f1_id}/status", headers=h_f2, json={"status": "COMPLETED"})
         assert cmms_f2_update_f1.status_code == 403
 
-        # 4. Work Order cross-branch isolation
+        # 4. Work Order composite (branch_id, machine_id) isolation: f2 updating same machine_id MUST NOT touch f1
         m_code = f"M-F1-{suffix}"
         created_wo_machines.append(m_code)
         wo_f1 = client.put(
             f"/api/v1/work-orders/{m_code}",
             headers=h_f1,
-            json={"order_code": f"WO-{suffix}", "product_name": "Branch F1 Product", "target_qty": 5000},
+            json={"order_code": f"WO-F1-{suffix}", "product_name": "Branch F1 Product", "target_qty": 5000},
         )
         assert wo_f1.status_code == 200
-        wo_f2_tamper = client.put(
+        wo_f2 = client.put(
             f"/api/v1/work-orders/{m_code}",
             headers=h_f2,
-            json={"order_code": "TAMPER", "product_name": "Cross Branch", "target_qty": 1000},
+            json={"order_code": f"WO-F2-{suffix}", "product_name": "Branch F2 Product", "target_qty": 1000},
         )
-        assert wo_f2_tamper.status_code == 403
+        assert wo_f2.status_code == 200
+        # Verify f1's row was NOT modified or hijacked by f2
+        f1_row = repo.get_work_order(m_code, branch_id="f1")
+        f2_row = repo.get_work_order(m_code, branch_id="f2")
+        assert f1_row is not None and f1_row["order_code"] == f"WO-F1-{suffix}" and f1_row["branch_id"] == "f1"
+        assert f2_row is not None and f2_row["order_code"] == f"WO-F2-{suffix}" and f2_row["branch_id"] == "f2"
 
         # 5. ERP Connector cross-branch isolation
         erp_id = f"erp-f1-{suffix}"

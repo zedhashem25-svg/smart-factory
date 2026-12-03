@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import struct
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -90,12 +91,58 @@ def hash_session_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def _ip_advisory_lock_key(ip: str) -> int:
+    """Derive a deterministic signed 64-bit PostgreSQL advisory lock key per IP address."""
+    digest = hashlib.blake2b(f"sf-login-rl:{ip[:64]}".encode("utf-8"), digest_size=8).digest()
+    return struct.unpack(">q", digest)[0]
+
+
 class DatabaseIpRateLimiter:
-    """PostgreSQL-backed sliding-window IP rate limiter (multi-worker & restart safe)."""
+    """Atomic PostgreSQL-backed sliding-window IP rate limiter (per-IP lock, multi-process & restart safe)."""
 
     def __init__(self, max_attempts: int = 15, window_seconds: int = 300) -> None:
         self.max_attempts = max_attempts
         self.window_seconds = window_seconds
+
+    def consume_if_allowed(
+        self,
+        ip: str,
+        *,
+        window_seconds: int | None = None,
+        max_attempts: int | None = None,
+    ) -> bool:
+        """Atomically check the IP rate limit and record the attempt under a per-IP PostgreSQL advisory lock.
+
+        Returns True if the attempt is permitted (and recorded), or False if the IP has reached the limit.
+        Different IP addresses use distinct advisory lock keys and never block each other.
+        """
+        win = self.window_seconds if window_seconds is None else window_seconds
+        limit = self.max_attempts if max_attempts is None else max_attempts
+        norm_ip = ip[:64]
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=win)
+        lock_key = _ip_advisory_lock_key(norm_ip)
+
+        with db_connection() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+            conn.execute(
+                "DELETE FROM login_rate_limits WHERE ip_address = %s AND attempted_at < %s",
+                (norm_ip, cutoff),
+            )
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM login_rate_limits
+                WHERE ip_address = %s AND attempted_at >= %s
+                """,
+                (norm_ip, cutoff),
+            ).fetchone()
+            if int(row["cnt"]) >= limit:
+                return False
+            conn.execute(
+                "INSERT INTO login_rate_limits (ip_address, attempted_at) VALUES (%s, NOW())",
+                (norm_ip,),
+            )
+            return True
 
     def is_limited(self, ip: str, *, window_seconds: int | None = None, max_attempts: int | None = None) -> bool:
         win = self.window_seconds if window_seconds is None else window_seconds
@@ -113,20 +160,26 @@ class DatabaseIpRateLimiter:
             return int(row["cnt"]) >= limit
 
     def record_failure(self, ip: str) -> None:
+        norm_ip = ip[:64]
         prune_before = datetime.now(timezone.utc) - timedelta(seconds=max(self.window_seconds * 2, 600))
+        lock_key = _ip_advisory_lock_key(norm_ip)
         with db_connection(as_dict=False) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
             conn.execute(
                 "INSERT INTO login_rate_limits (ip_address, attempted_at) VALUES (%s, NOW())",
-                (ip[:64],),
+                (norm_ip,),
             )
             conn.execute(
-                "DELETE FROM login_rate_limits WHERE attempted_at < %s",
-                (prune_before,),
+                "DELETE FROM login_rate_limits WHERE ip_address = %s AND attempted_at < %s",
+                (norm_ip, prune_before),
             )
 
     def clear(self, ip: str) -> None:
+        norm_ip = ip[:64]
+        lock_key = _ip_advisory_lock_key(norm_ip)
         with db_connection(as_dict=False) as conn:
-            conn.execute("DELETE FROM login_rate_limits WHERE ip_address = %s", (ip[:64],))
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+            conn.execute("DELETE FROM login_rate_limits WHERE ip_address = %s", (norm_ip,))
 
 
 login_ip_limiter = DatabaseIpRateLimiter()
@@ -260,17 +313,28 @@ class AuthStore:
                 ).fetchall()
             return [self._serialize_user(r) for r in rows]
 
-    def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+    def get_user_by_id(self, user_id: int, *, branch_id: str | None = None) -> dict[str, Any] | None:
         with db_connection() as conn:
-            row = conn.execute(
-                """
-                SELECT id, username, full_name, role, branch_id, scope, is_active,
-                       failed_login_attempts, locked_until, created_at, updated_at
-                FROM users
-                WHERE id = %s
-                """,
-                (user_id,),
-            ).fetchone()
+            if branch_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT id, username, full_name, role, branch_id, scope, is_active,
+                           failed_login_attempts, locked_until, created_at, updated_at
+                    FROM users
+                    WHERE id = %s AND branch_id = %s
+                    """,
+                    (user_id, branch_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT id, username, full_name, role, branch_id, scope, is_active,
+                           failed_login_attempts, locked_until, created_at, updated_at
+                    FROM users
+                    WHERE id = %s
+                    """,
+                    (user_id,),
+                ).fetchone()
             return self._serialize_user(row) if row else None
 
     def update_user(
@@ -299,10 +363,10 @@ class AuthStore:
             if is_active:
                 fields.append("failed_login_attempts = 0")
                 fields.append("locked_until = NULL")
-        if branch_id is not None:
+        if branch_id is not None and required_branch_id is None:
             fields.append("branch_id = %s")
             values.append(branch_id)
-        if scope is not None:
+        if scope is not None and required_branch_id is None:
             fields.append("scope = %s")
             values.append(scope)
         if new_password is not None:

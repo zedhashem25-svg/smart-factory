@@ -195,12 +195,11 @@ class CommercialStore:
             self.acknowledged_alerts = {str(a) for a in acked}
 
     def acknowledge_alert(self, alert_id: str, *, actor: str = "system", branch_id: str = "f1") -> None:
-        key = f"acknowledged_alerts:{branch_id}"
         if self.repo is not None:
-            existing = self.repo.get_setting(key, [])
+            existing = self.repo.get_setting("acknowledged_alerts", [], branch_id=branch_id)
             acked = set(existing) if isinstance(existing, list) else set()
             acked.add(alert_id)
-            self.repo.set_setting(key, sorted(acked), updated_by=actor, branch_id=branch_id)
+            self.repo.set_setting("acknowledged_alerts", sorted(acked), updated_by=actor, branch_id=branch_id)
             if branch_id == "f1":
                 self.acknowledged_alerts = acked
             return
@@ -285,7 +284,8 @@ class CommercialStore:
         downtime_hour_cost_egp: float,
         branch_id: str = "f1",
     ) -> dict[str, Any]:
-        existing = dict(self.work_orders.get(machine_id, DEFAULT_WORK_ORDERS["M-001"]))
+        db_existing = self.repo.get_work_order(machine_id, branch_id=branch_id) if self.repo is not None else None
+        existing = dict(db_existing or self.work_orders.get(machine_id, DEFAULT_WORK_ORDERS["M-001"]))
         existing.update({
             "machine_id": machine_id,
             "order_code": order_code,
@@ -297,9 +297,10 @@ class CommercialStore:
             "branch_id": branch_id,
         })
         if self.repo is not None:
-            # Persist first; if PostgreSQL is unavailable, raise DatabaseUnavailableError
+            # Composite PK (branch_id, machine_id) ensures branch_id is never altered or hijacked
             self.repo.upsert_work_order(existing, branch_id=branch_id)
-        self.work_orders[machine_id] = existing
+        if branch_id == "f1":
+            self.work_orders[machine_id] = existing
         return existing
 
     def build_commercial_snapshot(
@@ -315,8 +316,7 @@ class CommercialStore:
         if self.repo is not None:
             branch_wos = self.repo.load_work_orders(branch_id=branch_id)
             branch_dt = self.repo.load_downtime_events(branch_id=branch_id, limit=100)
-            acked_key = f"acknowledged_alerts:{branch_id or 'f1'}"
-            acked_raw = self.repo.get_setting(acked_key, [])
+            acked_raw = self.repo.get_setting("acknowledged_alerts", [], branch_id=(branch_id or "f1"))
             acked_set = set(acked_raw) if isinstance(acked_raw, list) else set()
         else:
             branch_wos = self.work_orders

@@ -683,7 +683,8 @@ def auth_bootstrap(payload: BootstrapAdminPayload, request: Request) -> JSONResp
 def auth_login(payload: LoginPayload, request: Request) -> JSONResponse:
     ip = request.client.host if request.client else "unknown"
     ua = request.headers.get("user-agent", "")
-    if login_ip_limiter.is_limited(ip):
+    # Atomic per-IP rate limit check + slot consumption under PostgreSQL advisory lock
+    if not login_ip_limiter.consume_if_allowed(ip):
         audit.record(
             actor=payload.username.strip().lower(),
             role="unauthenticated",
@@ -703,7 +704,6 @@ def auth_login(payload: LoginPayload, request: Request) -> JSONResponse:
         )
     except PermissionError as exc:
         code = str(exc)
-        login_ip_limiter.record_failure(ip)
         audit.record(
             actor=payload.username.strip().lower(),
             role="unauthenticated",
@@ -888,11 +888,9 @@ def update_user_endpoint(
         raise HTTPException(status_code=400, detail="Cannot deactivate your own active admin account.")
 
     eff_branch = principal.effective_branch()
-    target_user = auth_store.get_user_by_id(user_id)
-    if target_user is None:
-        raise HTTPException(status_code=404, detail="User not found.")
-    if eff_branch is not None:
-        if target_user["branch_id"] != eff_branch:
+    scoped_target = auth_store.get_user_by_id(user_id, branch_id=eff_branch)
+    if scoped_target is None:
+        if eff_branch is not None and auth_store.get_user_by_id(user_id) is not None:
             audit.record(
                 actor=principal.actor,
                 role=principal.role,
@@ -903,6 +901,8 @@ def update_user_endpoint(
                 branch_id=principal.branch_id,
             )
             raise HTTPException(status_code=403, detail="Forbidden: target user belongs to another branch.")
+        raise HTTPException(status_code=404, detail="User not found.")
+    if eff_branch is not None:
         if (payload.branch_id is not None and payload.branch_id != eff_branch) or payload.scope == "global":
             raise HTTPException(status_code=403, detail="Forbidden: cannot escalate user outside your branch.")
 
@@ -1132,10 +1132,7 @@ async def update_machine_work_order(
     payload: WorkOrderUpdatePayload,
     principal: Principal = Depends(require_permission("oee:configure", auth_store, audit)),
 ) -> dict[str, Any]:
-    eff_branch = principal.effective_branch()
-    existing_wo = repo.get_work_order(machine_id)
-    if eff_branch is not None and existing_wo is not None and existing_wo.get("branch_id") != eff_branch:
-        raise HTTPException(status_code=403, detail="Forbidden: work order belongs to another branch.")
+    # Composite PK (branch_id, machine_id) isolates each branch's work orders independently
     updated = commercial.update_work_order(
         machine_id,
         order_code=payload.order_code,
@@ -1273,11 +1270,11 @@ async def update_cmms_work_order_status_endpoint(
     principal: Principal = Depends(require_permission("maintenance:log", auth_store, audit)),
 ) -> dict[str, Any]:
     eff_branch = principal.effective_branch()
-    existing = repo.get_cmms_order(order_id)
+    existing = repo.get_cmms_order(order_id, branch_id=eff_branch)
     if existing is None:
+        if eff_branch is not None and repo.get_cmms_order(order_id) is not None:
+            raise HTTPException(status_code=403, detail="Forbidden: CMMS work order belongs to another branch.")
         raise HTTPException(status_code=404, detail="CMMS work order not found")
-    if eff_branch is not None and existing.get("branch_id") != eff_branch:
-        raise HTTPException(status_code=403, detail="Forbidden: CMMS work order belongs to another branch.")
     updated = enterprise.update_cmms_status(order_id, payload.status, branch_id=eff_branch)
     if updated is None:
         raise HTTPException(status_code=404, detail="CMMS work order not found")
@@ -1299,11 +1296,7 @@ async def register_erp_connector_endpoint(
     payload: ErpConnectionPayload,
     principal: Principal = Depends(require_permission("erp:manage", auth_store, audit)),
 ) -> dict[str, Any]:
-    eff_branch = principal.effective_branch()
-    if payload.conn_id:
-        existing = repo.get_erp_connector(payload.conn_id)
-        if eff_branch is not None and existing is not None and existing.get("branch_id") != eff_branch:
-            raise HTTPException(status_code=403, detail="Forbidden: ERP connector belongs to another branch.")
+    # Composite PK (branch_id, conn_id) keeps each branch's connectors strictly isolated
     conn = enterprise.register_or_update_erp(payload.model_dump(), branch_id=principal.branch_id)
     await asyncio.to_thread(
         audit.record,

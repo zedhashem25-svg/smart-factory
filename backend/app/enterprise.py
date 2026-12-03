@@ -1096,13 +1096,14 @@ class EnterpriseEngine:
     def trigger_erp_sync(self, conn_id: str, machines_count: int, *, branch_id: str | None = None) -> dict[str, Any]:
         target = None
         if self.repo is not None:
-            target = self.repo.get_erp_connector(conn_id)
-            if target is not None and branch_id is not None and target.get("branch_id") != branch_id:
-                raise PermissionError("CROSS_BRANCH_DENIED")
-        if target is None:
+            target = self.repo.get_erp_connector(conn_id, branch_id=branch_id)
+            if target is None and branch_id is not None:
+                # Differentiate cross-branch forbidden vs genuinely missing
+                other = self.repo.get_erp_connector(conn_id)
+                if other is not None:
+                    raise PermissionError("CROSS_BRANCH_DENIED")
+        if target is None and branch_id in (None, "f1"):
             target = next((c for c in self.erp_connectors if c["conn_id"] == conn_id), None)
-            if target is not None and branch_id is not None and target.get("branch_id", "f1") != branch_id:
-                raise PermissionError("CROSS_BRANCH_DENIED")
         now_iso = datetime.now(timezone.utc).isoformat()
         if target is None:
             raise KeyError(f"ERP connection '{conn_id}' not found")

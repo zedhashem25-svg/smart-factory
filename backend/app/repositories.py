@@ -18,9 +18,12 @@ from app.db import db_connection
 class OperationalRepository:
     """Transactional PostgreSQL persistence for core factory operational entities."""
 
-    def get_setting(self, key: str, default: Any = None) -> Any:
+    def get_setting(self, key: str, default: Any = None, *, branch_id: str = LOCAL_BRANCH_ID) -> Any:
         with db_connection() as conn:
-            row = conn.execute("SELECT value_json FROM system_settings WHERE key = %s", (key,)).fetchone()
+            row = conn.execute(
+                "SELECT value_json FROM system_settings WHERE branch_id = %s AND key = %s",
+                (branch_id, key),
+            ).fetchone()
             if row is None:
                 return default
             return json.loads(row["value_json"])
@@ -38,8 +41,7 @@ class OperationalRepository:
                 """
                 INSERT INTO system_settings (key, branch_id, value_json, updated_by, updated_at)
                 VALUES (%s, %s, %s, %s, NOW())
-                ON CONFLICT (key) DO UPDATE SET
-                    branch_id = EXCLUDED.branch_id,
+                ON CONFLICT (branch_id, key) DO UPDATE SET
                     value_json = EXCLUDED.value_json,
                     updated_by = EXCLUDED.updated_by,
                     updated_at = NOW()
@@ -56,12 +58,21 @@ class OperationalRepository:
                     (branch_id,),
                 ).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM work_orders ORDER BY machine_id ASC").fetchall()
+                rows = conn.execute("SELECT * FROM work_orders ORDER BY branch_id ASC, machine_id ASC").fetchall()
             return {str(r["machine_id"]): dict(r) for r in rows}
 
-    def get_work_order(self, machine_id: str) -> dict[str, Any] | None:
+    def get_work_order(self, machine_id: str, *, branch_id: str | None = None) -> dict[str, Any] | None:
         with db_connection() as conn:
-            row = conn.execute("SELECT * FROM work_orders WHERE machine_id = %s", (machine_id,)).fetchone()
+            if branch_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM work_orders WHERE branch_id = %s AND machine_id = %s",
+                    (branch_id, machine_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM work_orders WHERE machine_id = %s",
+                    (machine_id,),
+                ).fetchone()
             return dict(row) if row else None
 
     def upsert_work_order(self, wo: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> None:
@@ -73,7 +84,7 @@ class OperationalRepository:
                     target_qty, ideal_cycle_ms, unit_value_egp, downtime_hour_cost_egp, branch_id, updated_at
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
-                ON CONFLICT (machine_id) DO UPDATE SET
+                ON CONFLICT (branch_id, machine_id) DO UPDATE SET
                     order_code = EXCLUDED.order_code,
                     product_name = EXCLUDED.product_name,
                     machine_title_ar = EXCLUDED.machine_title_ar,
@@ -82,7 +93,6 @@ class OperationalRepository:
                     ideal_cycle_ms = EXCLUDED.ideal_cycle_ms,
                     unit_value_egp = EXCLUDED.unit_value_egp,
                     downtime_hour_cost_egp = EXCLUDED.downtime_hour_cost_egp,
-                    branch_id = EXCLUDED.branch_id,
                     updated_at = NOW()
                 """,
                 (
@@ -191,18 +201,30 @@ class OperationalRepository:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_cmms_order(self, order_id: int) -> dict[str, Any] | None:
+    def get_cmms_order(self, order_id: int, *, branch_id: str | None = None) -> dict[str, Any] | None:
         with db_connection() as conn:
-            row = conn.execute(
-                """
-                SELECT id, wo_number, machine_id, maintenance_type, priority,
-                       title_ar, title_en, assigned_tech, status, trigger_rule,
-                       estimated_cost_egp, spare_parts, scheduled_date, branch_id
-                FROM cmms_work_orders
-                WHERE id = %s
-                """,
-                (int(order_id),),
-            ).fetchone()
+            if branch_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT id, wo_number, machine_id, maintenance_type, priority,
+                           title_ar, title_en, assigned_tech, status, trigger_rule,
+                           estimated_cost_egp, spare_parts, scheduled_date, branch_id
+                    FROM cmms_work_orders
+                    WHERE id = %s AND branch_id = %s
+                    """,
+                    (int(order_id), branch_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT id, wo_number, machine_id, maintenance_type, priority,
+                           title_ar, title_en, assigned_tech, status, trigger_rule,
+                           estimated_cost_egp, spare_parts, scheduled_date, branch_id
+                    FROM cmms_work_orders
+                    WHERE id = %s
+                    """,
+                    (int(order_id),),
+                ).fetchone()
             return dict(row) if row else None
 
     def insert_cmms_order(self, order: dict[str, Any], *, branch_id: str = LOCAL_BRANCH_ID) -> dict[str, Any]:
@@ -349,9 +371,15 @@ class OperationalRepository:
                 result.append(d)
             return result
 
-    def get_erp_connector(self, conn_id: str) -> dict[str, Any] | None:
+    def get_erp_connector(self, conn_id: str, *, branch_id: str | None = None) -> dict[str, Any] | None:
         with db_connection() as conn:
-            row = conn.execute("SELECT * FROM erp_connections WHERE conn_id = %s", (conn_id,)).fetchone()
+            if branch_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM erp_connections WHERE branch_id = %s AND conn_id = %s",
+                    (branch_id, conn_id),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM erp_connections WHERE conn_id = %s", (conn_id,)).fetchone()
             if row is None:
                 return None
             d = dict(row)
@@ -367,7 +395,7 @@ class OperationalRepository:
                     sync_schedule, enabled, status, field_mapping_json, last_sync_at, last_sync_result, branch_id
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (conn_id) DO UPDATE SET
+                ON CONFLICT (branch_id, conn_id) DO UPDATE SET
                     erp_type = EXCLUDED.erp_type,
                     display_name = EXCLUDED.display_name,
                     endpoint_url = EXCLUDED.endpoint_url,
@@ -378,8 +406,7 @@ class OperationalRepository:
                     status = EXCLUDED.status,
                     field_mapping_json = EXCLUDED.field_mapping_json,
                     last_sync_at = EXCLUDED.last_sync_at,
-                    last_sync_result = EXCLUDED.last_sync_result,
-                    branch_id = EXCLUDED.branch_id
+                    last_sync_result = EXCLUDED.last_sync_result
                 """,
                 (
                     conn_obj["conn_id"],
