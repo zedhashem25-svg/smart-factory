@@ -187,6 +187,9 @@ def test_09_10_15_overnight_shift_planned_break_and_insufficient_data() -> None:
         "start_time_local": "22:00:00",
         "end_time_local": "06:00:00",
         "planned_break_min": 30.0,
+        "breaks": [
+            {"break_name": "Night Break", "start_time_local": "01:45:00", "end_time_local": "02:15:00"},
+        ],
     }
     win = resolve_shift_window(night_shift, date(2026, 12, 4), "Africa/Cairo")
     assert win["crosses_midnight"] is True
@@ -195,7 +198,7 @@ def test_09_10_15_overnight_shift_planned_break_and_insufficient_data() -> None:
     assert win["shift_span_sec"] == 28800.0
     assert win["planned_break_sec"] == 1800.0
 
-    # 10. Partial window overlap (first 4 hours of an 8-hour shift -> half the 30min break = 15min = 900s)
+    # 10. Partial window overlap (20:00Z..00:00Z overlaps 01:45..02:00 local = 23:45Z..00:00Z = 15min = 900s!)
     partial_break = compute_shift_break_overlap_sec(
         win,
         win["window_start_utc"],
@@ -203,9 +206,9 @@ def test_09_10_15_overnight_shift_planned_break_and_insufficient_data() -> None:
     )
     assert partial_break == 900.0
 
-    # Verify shift planned break deduction converts unannotated break stop into planned_downtime -> A = 100%
+    # Verify explicit shift break interval converts scheduled break stop into planned_downtime -> A = 100%
     t0 = datetime(2026, 12, 4, 20, 0, 0, tzinfo=timezone.utc)
-    # 100s window: 80s RUNNING + 20s STOPPED (break), shift_planned_break_sec = 20s
+    # 100s window: 80s RUNNING + 20s STOPPED (during explicit scheduled break 80..100s)
     samples = [
         {"ts": t0, "state_desc": "RUNNING", "status": 1, "total_count": 0, "good_count": 0, "reject_count": 0, "power_kw": 10.0, "data_source": "simulator"},
         {"ts": t0 + timedelta(seconds=40), "state_desc": "RUNNING", "status": 1, "total_count": 10, "good_count": 10, "reject_count": 0, "power_kw": 10.0, "data_source": "simulator"},
@@ -217,7 +220,7 @@ def test_09_10_15_overnight_shift_planned_break_and_insufficient_data() -> None:
         window_start=t0,
         window_end=t0 + timedelta(seconds=100),
         ideal_cycle_time_ms=4000.0,
-        shift_planned_break_sec=20.0,
+        shift_break_intervals=[(t0 + timedelta(seconds=80), t0 + timedelta(seconds=100))],
     )
     assert res_break["availability_pct"] == 100.0
     assert res_break["audit_breakdown"]["shift_planned_break_deducted_sec"] == 20.0

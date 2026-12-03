@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.auth import (
     COOKIE_SECURE,
@@ -31,6 +31,7 @@ from app.oee_engine import (
     aggregate_plant_oee,
     compute_machine_timeseries_oee_and_energy,
     compute_shift_break_overlap_sec,
+    get_branch_local_date,
     resolve_shift_window,
 )
 from app.protocols import (
@@ -377,21 +378,44 @@ def db_write_raw(item: Telemetry) -> bool:
             if cur.rowcount == 0:
                 existing = conn.execute(
                     """
-                    SELECT state_desc, status, total_count, good_count, reject_count,
-                           power_kw, current_a, voltage_v, pf, temp_c, energy_kwh_total
+                    SELECT line_id, state_desc, status, total_count, good_count, reject_count,
+                           cycle_time_ms, power_kw, current_a, voltage_v, pf, temp_c, data_source,
+                           voltage_l1_v, voltage_l2_v, voltage_l3_v,
+                           current_l1_a, current_l2_a, current_l3_a, energy_kwh_total
                     FROM telemetry
                     WHERE factory_id = %s AND machine_id = %s AND ts = %s
                     """,
                     (item.factory_id, item.machine_id, item.ts),
                 ).fetchone()
+
+                def _eq_opt_float(a: Any, b: Any) -> bool:
+                    if a is None and b is None:
+                        return True
+                    if a is None or b is None:
+                        return False
+                    return float(a) == float(b)
+
                 is_exact = existing is not None and (
-                    existing["state_desc"] == item.state_desc
+                    str(existing["line_id"]) == str(item.line_id)
+                    and str(existing["state_desc"]) == str(item.state_desc)
                     and int(existing["status"]) == int(item.status)
                     and int(existing["total_count"]) == int(item.total_count)
                     and int(existing["good_count"]) == int(item.good_count)
                     and int(existing["reject_count"]) == int(item.reject_count)
+                    and float(existing["cycle_time_ms"]) == float(item.cycle_time_ms)
                     and float(existing["power_kw"]) == float(item.power_kw)
-                    and existing["energy_kwh_total"] == item.energy_kwh_total
+                    and float(existing["current_a"]) == float(item.current_a)
+                    and float(existing["voltage_v"]) == float(item.voltage_v)
+                    and float(existing["pf"]) == float(item.pf)
+                    and float(existing["temp_c"]) == float(item.temp_c)
+                    and str(existing["data_source"]) == str(item.data_source)
+                    and _eq_opt_float(existing["voltage_l1_v"], item.voltage_l1_v)
+                    and _eq_opt_float(existing["voltage_l2_v"], item.voltage_l2_v)
+                    and _eq_opt_float(existing["voltage_l3_v"], item.voltage_l3_v)
+                    and _eq_opt_float(existing["current_l1_a"], item.current_l1_a)
+                    and _eq_opt_float(existing["current_l2_a"], item.current_l2_a)
+                    and _eq_opt_float(existing["current_l3_a"], item.current_l3_a)
+                    and _eq_opt_float(existing["energy_kwh_total"], item.energy_kwh_total)
                 )
                 conflict_type = "EXACT_DUPLICATE" if is_exact else "PAYLOAD_CONFLICT"
                 conn.execute(
@@ -1029,13 +1053,29 @@ class OeeTargetUpdate(BaseModel):
 class DowntimeAnnotation(BaseModel):
     machine_id: str = Field(min_length=1, max_length=80)
     reason_code: str = Field(min_length=2, max_length=80)
-    duration_min: float = Field(default=15.0, ge=0.1, le=720.0)
+    duration_min: float = Field(default=15.0, gt=0.0, le=720.0)
     downtime_type: str = Field(default="UNPLANNED", pattern=r"^(PLANNED|UNPLANNED)$")
     work_order_code: str = Field(default="", max_length=60)
     event_key: str | None = Field(default=None, max_length=120)
     started_at: datetime | None = None
     ended_at: datetime | None = None
     note: str = Field(default="", max_length=250)
+
+    @model_validator(mode="after")
+    def _validate_interval(self) -> "DowntimeAnnotation":
+        if self.started_at is not None and self.ended_at is not None:
+            if self.ended_at <= self.started_at:
+                raise ValueError("ended_at must be strictly greater than started_at.")
+            span_min = (self.ended_at - self.started_at).total_seconds() / 60.0
+            if span_min > 1440.0:
+                raise ValueError("Downtime event interval cannot exceed 24 hours (1440 minutes).")
+        return self
+
+
+class ShiftBreakPayload(BaseModel):
+    break_name: str = Field(default="Planned Break", min_length=1, max_length=80)
+    start_time_local: str = Field(pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+    end_time_local: str = Field(pattern=r"^\d{2}:\d{2}(:\d{2})?$")
 
 
 class ShiftPayload(BaseModel):
@@ -1045,6 +1085,7 @@ class ShiftPayload(BaseModel):
     start_time_local: str = Field(pattern=r"^\d{2}:\d{2}(:\d{2})?$")
     end_time_local: str = Field(pattern=r"^\d{2}:\d{2}(:\d{2})?$")
     planned_break_min: float = Field(default=0.0, ge=0.0, le=180.0)
+    breaks: list[ShiftBreakPayload] | None = None
     active: bool = True
 
 
@@ -1311,26 +1352,39 @@ def _compute_branch_oee_bundle(
         return aggregate_plant_oee([]), {}
 
     shift_ctx: dict[str, Any] | None = None
-    shift_planned_break_sec = 0.0
+    shift_break_intervals: list[tuple[datetime, datetime]] | None = None
     tz_name = repo.get_branch_timezone(branch_id)
+    now_utc = datetime.now(timezone.utc)
 
     if shift_code:
         shift_row = repo.get_shift(shift_code, branch_id=branch_id)
         if shift_row is None:
             raise HTTPException(status_code=404, detail=f"Shift '{shift_code}' not found in your branch.")
-        target_date = shift_date or datetime.now(timezone.utc).date()
-        shift_win = resolve_shift_window(shift_row, target_date, tz_name)
+        # Default shift date uses the branch's LOCAL timezone, never UTC date!
+        target_date = shift_date or get_branch_local_date(tz_name, now_utc)
+        shift_win = resolve_shift_window(shift_row, target_date, tz_name, breaks=shift_row.get("breaks", []))
         ws = window_start or shift_win["window_start_utc"]
         we = window_end or shift_win["window_end_utc"]
-        shift_planned_break_sec = compute_shift_break_overlap_sec(shift_win, ws, we)
+        shift_break_intervals = shift_win["break_intervals_utc"]
+        effective_break_sec = compute_shift_break_overlap_sec(shift_win, ws, we)
         shift_ctx = {
-            **shift_win,
+            "shift_code": shift_win["shift_code"],
+            "name_ar": shift_win["name_ar"],
+            "name_en": shift_win["name_en"],
+            "timezone_name": shift_win["timezone_name"],
+            "shift_date": shift_win["shift_date"],
+            "crosses_midnight": shift_win["crosses_midnight"],
+            "window_start_local": shift_win["window_start_local"],
+            "window_end_local": shift_win["window_end_local"],
             "window_start_utc": shift_win["window_start_utc"].isoformat(),
             "window_end_utc": shift_win["window_end_utc"].isoformat(),
-            "effective_planned_break_sec": round(shift_planned_break_sec, 1),
+            "shift_span_sec": shift_win["shift_span_sec"],
+            "planned_break_sec": shift_win["planned_break_sec"],
+            "breaks": shift_win["breaks"],
+            "effective_planned_break_sec": round(effective_break_sec, 1),
         }
     else:
-        we = window_end or datetime.now(timezone.utc)
+        we = window_end or now_utc
         ws = window_start or (we - timedelta(hours=max(window_hours, 0.05)))
 
     grouped = repo.load_telemetry_window(
@@ -1347,7 +1401,6 @@ def _compute_branch_oee_bundle(
     )
     wos = repo.load_work_orders(branch_id=branch_id)
     default_cycle = float(runtime_settings["ideal_cycle_time_ms"])
-    now_utc = datetime.now(timezone.utc)
 
     machine_ids = sorted(set(grouped.keys()) | set(dt_events.keys()) | ({machine_id} if machine_id else set()))
     per_machine: dict[str, dict[str, Any]] = {}
@@ -1360,7 +1413,7 @@ def _compute_branch_oee_bundle(
             window_end=we,
             ideal_cycle_time_ms=ideal_ms,
             downtime_events=dt_events.get(m_id, []),
-            shift_planned_break_sec=shift_planned_break_sec,
+            shift_break_intervals=shift_break_intervals,
             reference_now=now_utc,
         )
 

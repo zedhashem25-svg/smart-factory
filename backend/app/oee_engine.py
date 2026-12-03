@@ -1,30 +1,24 @@
-"""Real Time-Series Industrial OEE, Energy & Shift Engine (Phase 3B Closure).
+"""Real Time-Series Industrial OEE, Energy & Shift Engine (Phase 3B.1 Final Integrity).
 
 Design Guarantees:
 1. Exact Half-Open Interval Algebra over [window_start, window_end]:
    - Every second of the report window is partitioned into mutually exclusive buckets:
      run_time_sec + unplanned_stop_time_sec + planned_downtime_sec + missing_data_sec + edge_margin_sec == window_span_sec.
-   - Overlapping planned or unplanned downtime events are union-merged before intersection,
-     so NO second is ever double-counted.
-   - Downtime events partially overlapping [window_start, window_end] are clipped strictly
-     to the report window.
-   - Planned downtime NEVER subtracts from observed RUNNING time and NEVER inflates Availability.
-   - Telemetry gaps (> max_gap_sec or DISCONNECTED) NEVER become RUNNING or confirmed downtime
-     without an explicit recorded downtime event; unannotated gaps remain `missing_data_sec`.
-2. Safe Energy Accounting (Direct Cumulative Meter + Trapezoidal Power Integration):
-   - Validates finiteness and non-negativity of all meter and power readings.
-   - Distinguishes plausible meter resets to ~0 (adds post-reset consumption) from illogical
-     backward jumps (flags meter anomaly and refuses to emit misleading kWh).
-   - Never subtracts readings across different `data_source` labels or telemetry gaps.
-   - Returns `None` + `INSUFFICIENT_DATA` whenever coverage or valid intervals are insufficient.
-3. Timezone-Aware Shift Windows:
-   - Resolves per-branch local shift schedules (including overnight shifts crossing midnight)
-     accurately into UTC via IANA `ZoneInfo`.
-   - Applies shift planned breaks proportionally when a custom window partially overlaps a shift,
-     without double-counting explicit planned downtime events.
-4. Honest Data Provenance:
-   - Explicitly classifies results into MEASURED, DERIVED, SIMULATOR, STALE, INSUFFICIENT_DATA,
-     and NOT_METERED (for absent 3-phase L1/L2/L3 meters).
+   - Overlapping planned or unplanned downtime events and explicit shift breaks are union-merged
+     before intersection, so NO second is ever double-counted.
+   - Shift breaks are represented as true local time intervals (supporting multiple breaks per shift,
+     overnight shifts crossing midnight, and DST transitions via ZoneInfo) — NEVER proportional guesses
+     and NEVER stealing unrelated random stops.
+2. Honest Energy Reliability & Coverage Separation:
+   - Separates telemetry coverage (`data_coverage_pct`), cumulative meter coverage (`meter_coverage_pct`),
+     and trapezoidal power coverage (`power_coverage_pct`).
+   - Rejects mixed `data_source` meter series, illogical backward meter jumps, negative/NaN/Inf values,
+     and insufficient coverage (< 20%) by returning `None` + `INSUFFICIENT_DATA` (never 0.0 kWh).
+   - `VERIFIED_METER` requires >= 80% meter coverage, zero gaps, zero source mismatches, zero anomalies,
+     zero resets, and fresh (non-stale) data.
+3. Branch-Local Calendar Dates & Shift Windows:
+   - Default shift date is derived from the branch's local IANA timezone (`get_branch_local_date`),
+     never UTC date, preventing off-by-one-day bugs near midnight.
 """
 from __future__ import annotations
 
@@ -47,6 +41,21 @@ def _to_utc(dt: datetime | str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _get_zoneinfo(timezone_name: str | None) -> tuple[ZoneInfo, str]:
+    name = (timezone_name or "UTC").strip() or "UTC"
+    try:
+        return ZoneInfo(name), name
+    except ZoneInfoNotFoundError:
+        return ZoneInfo("UTC"), "UTC"
+
+
+def get_branch_local_date(timezone_name: str = "UTC", now_utc: datetime | None = None) -> date:
+    """Return the current local calendar date for a branch's IANA timezone (not UTC date)."""
+    ref = _to_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    tz, _ = _get_zoneinfo(timezone_name)
+    return ref.astimezone(tz).date()
+
+
 def _parse_local_time(val: str | time) -> time:
     if isinstance(val, time):
         return val
@@ -60,21 +69,18 @@ def resolve_shift_window(
     shift: dict[str, Any],
     shift_date: date,
     timezone_name: str = "UTC",
+    breaks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Resolve a branch-local shift definition on `shift_date` into an exact UTC [start, end] window.
+    """Resolve a branch-local shift definition + explicit break windows on `shift_date` into UTC.
 
     Handles:
     - Normal daytime shifts (e.g. 08:00 -> 16:00)
     - Shifts ending at midnight (e.g. 16:00 -> 00:00)
     - Overnight shifts crossing midnight (e.g. 22:00 -> 06:00 next local day)
-    - Local branch IANA timezone & DST conversions to UTC
+    - Multiple explicit breaks per shift, including breaks crossing midnight or on the next local day
+    - Local branch IANA timezone & seasonal DST transitions via ZoneInfo
     """
-    try:
-        tz = ZoneInfo(timezone_name or "UTC")
-    except ZoneInfoNotFoundError:
-        tz = ZoneInfo("UTC")
-        timezone_name = "UTC"
-
+    tz, resolved_tz = _get_zoneinfo(timezone_name)
     start_t = _parse_local_time(shift["start_time_local"])
     end_t = _parse_local_time(shift["end_time_local"])
 
@@ -86,14 +92,39 @@ def resolve_shift_window(
     start_utc = start_local.astimezone(timezone.utc)
     end_utc = end_local.astimezone(timezone.utc)
     shift_span_sec = max((end_utc - start_utc).total_seconds(), 0.0)
-    planned_break_sec = max(float(shift.get("planned_break_min") or 0.0) * 60.0, 0.0)
-    planned_break_sec = min(planned_break_sec, shift_span_sec)
+
+    resolved_breaks: list[dict[str, Any]] = []
+    break_utc_intervals: list[tuple[datetime, datetime]] = []
+    raw_breaks = breaks if breaks is not None else (shift.get("breaks") or [])
+    for br in raw_breaks:
+        b_start_t = _parse_local_time(br["start_time_local"])
+        b_end_t = _parse_local_time(br["end_time_local"])
+        b_start_date = (shift_date + timedelta(days=1)) if (crosses_midnight and b_start_t < start_t) else shift_date
+        b_end_date = (b_start_date + timedelta(days=1)) if (b_end_t <= b_start_t) else b_start_date
+        b_start_local = datetime.combine(b_start_date, b_start_t, tzinfo=tz)
+        b_end_local = datetime.combine(b_end_date, b_end_t, tzinfo=tz)
+        b_start_utc = max(b_start_local.astimezone(timezone.utc), start_utc)
+        b_end_utc = min(b_end_local.astimezone(timezone.utc), end_utc)
+        if b_end_utc > b_start_utc:
+            break_utc_intervals.append((b_start_utc, b_end_utc))
+            resolved_breaks.append({
+                "break_name": str(br.get("break_name") or "Planned Break"),
+                "start_local": b_start_local.isoformat(),
+                "end_local": b_end_local.isoformat(),
+                "start_utc": b_start_utc.isoformat(),
+                "end_utc": b_end_utc.isoformat(),
+                "duration_sec": round((b_end_utc - b_start_utc).total_seconds(), 1),
+            })
+
+    # Compute exact merged break duration (zero double-counting if breaks overlap)
+    merged_break_f = _merge_intervals([(s.timestamp(), e.timestamp()) for s, e in break_utc_intervals])
+    planned_break_sec = _intervals_duration(merged_break_f)
 
     return {
         "shift_code": str(shift.get("shift_code", "")),
         "name_ar": str(shift.get("name_ar", "")),
         "name_en": str(shift.get("name_en", "")),
-        "timezone_name": timezone_name,
+        "timezone_name": resolved_tz,
         "shift_date": shift_date.isoformat(),
         "crosses_midnight": crosses_midnight,
         "window_start_local": start_local.isoformat(),
@@ -102,6 +133,8 @@ def resolve_shift_window(
         "window_end_utc": end_utc,
         "shift_span_sec": round(shift_span_sec, 1),
         "planned_break_sec": round(planned_break_sec, 1),
+        "breaks": resolved_breaks,
+        "break_intervals_utc": break_utc_intervals,
     }
 
 
@@ -110,21 +143,14 @@ def compute_shift_break_overlap_sec(
     window_start: datetime,
     window_end: datetime,
 ) -> float:
-    """Compute effective planned break seconds for a report window that may partially overlap a shift."""
-    ws = _to_utc(window_start)
-    we = _to_utc(window_end)
-    s_start = _to_utc(shift_window["window_start_utc"])
-    s_end = _to_utc(shift_window["window_end_utc"])
-    shift_span = (s_end - s_start).total_seconds()
-    if shift_span <= 0:
+    """Compute exact overlap seconds of a shift's real break intervals with [window_start, window_end]."""
+    ws_ts = _to_utc(window_start).timestamp()
+    we_ts = _to_utc(window_end).timestamp()
+    break_ivs = shift_window.get("break_intervals_utc") or []
+    if not break_ivs:
         return 0.0
-    ov_start = max(ws, s_start)
-    ov_end = min(we, s_end)
-    overlap_sec = max((ov_end - ov_start).total_seconds(), 0.0)
-    if overlap_sec <= 0:
-        return 0.0
-    planned_break = max(float(shift_window.get("planned_break_sec") or 0.0), 0.0)
-    return min(planned_break * (overlap_sec / shift_span), overlap_sec)
+    raw = [(_to_utc(s).timestamp(), _to_utc(e).timestamp()) for s, e in break_ivs]
+    return _intervals_duration(_clip_intervals(raw, ws_ts, we_ts))
 
 
 # ---------------- HALF-OPEN INTERVAL ALGEBRA ----------------
@@ -272,23 +298,27 @@ def _normalize_downtime_events(
 def _compute_safe_energy(
     in_window: list[dict[str, Any]],
     *,
+    window_span_sec: float,
     max_gap_sec: float,
-    coverage_pct: float,
+    is_stale: bool = False,
     min_energy_coverage_pct: float = 20.0,
     max_plausible_kw: float = 2000.0,
 ) -> dict[str, Any]:
-    """Compute honest energy consumption (kWh) from cumulative meter or trapezoidal power integration.
+    """Compute honest energy consumption (kWh) separating telemetry, meter, and power coverage.
 
     Safely handles:
-    - Meter resets to 0 (adds post-reset delta instead of dropping or going negative)
-    - Illogical backward meter jumps (rejects corrupted meter series)
-    - Negative / NaN / Inf readings
+    - Separate meter coverage (`meter_coverage_pct`) vs power coverage (`power_coverage_pct`)
+    - Meter resets to ~0 (sums pre/post reset, marks PARTIAL_DATA if reset occurred)
+    - Illogical backward meter jumps -> rejected (energy_kwh = None, INSUFFICIENT_DATA)
+    - Source changes mid-window -> rejected for meter, downgraded for trapezoidal
+    - Negative / NaN / Inf readings -> rejected
     - Communication gaps (> max_gap_sec) and DISCONNECTED samples
-    - Data source mismatches mid-window
-    - Insufficient samples or coverage (returns None + INSUFFICIENT_DATA)
+    - Stale data -> STALE
     """
+    denom_span = max(window_span_sec, 1.0)
     trapezoid_kwh = 0.0
     idle_kwh = 0.0
+    power_covered_sec = 0.0
     valid_power_intervals = 0
     invalid_power_samples = 0
     power_gap_intervals = 0
@@ -319,13 +349,17 @@ def _compute_safe_energy(
         p1 = float(raw_p1)
         step_kwh = ((p0 + p1) / 2.0) * (dt / 3600.0)
         trapezoid_kwh += step_kwh
+        power_covered_sec += dt
         valid_power_intervals += 1
         if state != "RUNNING" and p0 > 0.5:
             idle_kwh += step_kwh
 
-    # Evaluate direct cumulative energy meter (`energy_kwh_total`) step-by-step
+    power_coverage_pct = round(min((power_covered_sec / denom_span) * 100.0, 100.0), 1)
+
+    # Evaluate direct cumulative energy meter (`energy_kwh_total`) step-by-step with its OWN coverage
     metered_rows = [r for r in in_window if r.get("energy_kwh_total") is not None]
     meter_kwh = 0.0
+    meter_covered_sec = 0.0
     meter_valid_steps = 0
     meter_resets_detected = 0
     meter_anomalies = 0
@@ -369,43 +403,71 @@ def _compute_safe_energy(
                         meter_anomalies += 1
                     else:
                         meter_kwh += delta
+                        meter_covered_sec += dt
                         meter_valid_steps += 1
                 else:
-                    # Decreased reading: distinguish genuine reset-to-zero vs corrupt backward jump.
-                    # A genuine reset starts near 0 (<= max_step_kwh AND significantly below e0, e.g. <= 20% of e0 or <= 2.0 kWh)
                     is_plausible_reset = (e1 <= max_step_kwh) and (e1 <= max(2.0, e0 * 0.20))
                     if is_plausible_reset:
                         meter_resets_detected += 1
                         meter_kwh += e1
+                        meter_covered_sec += dt
                         meter_valid_steps += 1
                     else:
                         meter_anomalies += 1
 
-            # Meter series is only trustworthy if zero backward anomalies and zero invalid negative readings
-            if meter_valid_steps >= 1 and meter_anomalies == 0 and meter_invalid_samples == 0:
+            if (
+                meter_valid_steps >= 1
+                and meter_anomalies == 0
+                and meter_invalid_samples == 0
+                and meter_source_mismatches == 0
+            ):
                 meter_usable = True
 
-    # Decide final energy value & reliability honestly
+    meter_coverage_pct = round(min((meter_covered_sec / denom_span) * 100.0, 100.0), 1)
     sources = {str(r.get("data_source") or "stream").strip().lower() for r in in_window}
-    if meter_usable and coverage_pct >= min_energy_coverage_pct:
+
+    # Decide final energy value & reliability strictly from its OWN coverage & integrity
+    if meter_usable and meter_coverage_pct >= min_energy_coverage_pct:
         final_kwh: float | None = round(meter_kwh, 3)
         final_idle_kwh: float | None = round(idle_kwh, 3) if valid_power_intervals > 0 else None
         energy_source = "DIRECT_ENERGY_METER_DELTA"
-        energy_reliability = "VERIFIED_METER" if (meter_gap_skips == 0 and coverage_pct >= 80.0) else "PARTIAL_DATA"
-        energy_provenance = _classify_provenance(sources, is_insufficient=False, is_stale=False, is_derived=False)
+        if is_stale:
+            energy_reliability = "STALE"
+        elif meter_coverage_pct >= 80.0 and meter_gap_skips == 0 and meter_resets_detected == 0:
+            energy_reliability = "VERIFIED_METER"
+        else:
+            energy_reliability = "PARTIAL_DATA"
+        energy_provenance = _classify_provenance(sources, is_insufficient=False, is_stale=is_stale, is_derived=False)
+    elif len(metered_rows) >= 2 and meter_source_mismatches > 0:
+        final_kwh = None
+        final_idle_kwh = None
+        energy_source = "SOURCE_MISMATCH_REJECTED"
+        energy_reliability = "INSUFFICIENT_DATA"
+        energy_provenance = "INSUFFICIENT_DATA"
     elif len(metered_rows) >= 2 and (meter_anomalies > 0 or meter_invalid_samples > 0):
-        # Meter was present but emitted corrupted/illogical decreasing or negative readings -> DO NOT emit a misleading number!
         final_kwh = None
         final_idle_kwh = None
         energy_source = "METER_ANOMALY_REJECTED"
         energy_reliability = "INSUFFICIENT_DATA"
         energy_provenance = "INSUFFICIENT_DATA"
-    elif valid_power_intervals >= 1 and invalid_power_samples == 0 and coverage_pct >= min_energy_coverage_pct:
+    elif len(metered_rows) >= 2 and meter_coverage_pct < min_energy_coverage_pct:
+        # Cumulative meter was present but failed to cover the window -> do NOT silently present partial meter as verified!
+        final_kwh = None
+        final_idle_kwh = None
+        energy_source = "INSUFFICIENT_METER_COVERAGE"
+        energy_reliability = "INSUFFICIENT_DATA"
+        energy_provenance = "INSUFFICIENT_DATA"
+    elif valid_power_intervals >= 1 and invalid_power_samples == 0 and power_coverage_pct >= min_energy_coverage_pct:
         final_kwh = round(trapezoid_kwh, 3)
         final_idle_kwh = round(idle_kwh, 3)
         energy_source = "TRAPEZOIDAL_POWER_INTEGRATION"
-        energy_reliability = "VERIFIED_DERIVED" if (power_gap_intervals == 0 and coverage_pct >= 80.0) else "PARTIAL_DATA"
-        energy_provenance = _classify_provenance(sources, is_insufficient=False, is_stale=False, is_derived=True)
+        if is_stale:
+            energy_reliability = "STALE"
+        elif power_coverage_pct >= 80.0 and power_gap_intervals == 0 and source_mismatch_intervals == 0:
+            energy_reliability = "VERIFIED_DERIVED"
+        else:
+            energy_reliability = "PARTIAL_DATA"
+        energy_provenance = _classify_provenance(sources, is_insufficient=False, is_stale=is_stale, is_derived=True)
     else:
         final_kwh = None
         final_idle_kwh = None
@@ -455,6 +517,8 @@ def _compute_safe_energy(
         "current_imbalance_pct": i_imbalance,
         "data_reliability": "THREE_PHASE_METERED" if has_3ph else "SINGLE_CHANNEL_ONLY",
         "energy_audit": {
+            "meter_coverage_pct": meter_coverage_pct,
+            "power_coverage_pct": power_coverage_pct,
             "valid_power_intervals": valid_power_intervals,
             "invalid_power_samples": invalid_power_samples,
             "power_gap_intervals": power_gap_intervals,
@@ -476,9 +540,9 @@ def compute_machine_timeseries_oee_and_energy(
     window_end: datetime,
     ideal_cycle_time_ms: float,
     downtime_events: list[dict[str, Any]] | None = None,
+    shift_break_intervals: list[tuple[datetime, datetime]] | None = None,
     planned_downtime_sec: float = 0.0,
     unplanned_annotated_sec: float = 0.0,
-    shift_planned_break_sec: float = 0.0,
     max_gap_sec: float = 60.0,
     stale_after_sec: float = 120.0,
     reference_now: datetime | None = None,
@@ -503,15 +567,20 @@ def compute_machine_timeseries_oee_and_energy(
         in_window.append({**row, "_ts": ts})
     in_window.sort(key=lambda r: r["_ts"])
 
-    # Normalize explicit downtime event intervals (clamped & union-merged -> zero double counting)
+    # Normalize explicit downtime event intervals + explicit shift break intervals (clamped & union-merged)
     planned_iv, unplanned_iv = _normalize_downtime_events(downtime_events, ws_ts, we_ts)
+    break_iv: list[Interval] = []
+    if shift_break_intervals:
+        raw_br = [(_to_utc(s).timestamp(), _to_utc(e).timestamp()) for s, e in shift_break_intervals]
+        break_iv = _clip_intervals(raw_br, ws_ts, we_ts)
+    all_planned_iv = _merge_intervals(planned_iv + break_iv)
+    has_interval_inputs = (downtime_events is not None) or bool(break_iv)
 
     if len(in_window) < 2:
-        # Even with < 2 telemetry samples, still account for explicit downtime intervals accurately
         gap_all: list[Interval] = [(ws_ts, we_ts)] if window_span_sec > 0 else []
-        gap_planned_sec = _intervals_duration(_intersect_intervals(gap_all, planned_iv))
+        gap_planned_sec = _intervals_duration(_intersect_intervals(gap_all, all_planned_iv))
         gap_unplanned_sec = _intervals_duration(
-            _intersect_intervals(_subtract_intervals(gap_all, planned_iv), unplanned_iv)
+            _intersect_intervals(_subtract_intervals(gap_all, all_planned_iv), unplanned_iv)
         )
         missing_sec = max(window_span_sec - gap_planned_sec - gap_unplanned_sec, 0.0)
         return {
@@ -538,7 +607,7 @@ def compute_machine_timeseries_oee_and_energy(
                 "current_l3_a": None,
                 "voltage_imbalance_pct": None,
                 "current_imbalance_pct": None,
-                "data_reliability": "NOT_METERED",
+                "data_reliability": "SINGLE_CHANNEL_ONLY",
             },
             "audit_breakdown": {
                 "window_start": ws.isoformat(),
@@ -554,14 +623,14 @@ def compute_machine_timeseries_oee_and_energy(
                 "planned_production_time_sec": round(gap_unplanned_sec, 1),
                 "missing_data_sec": round(missing_sec, 1),
                 "edge_margin_sec": 0.0,
-                "shift_planned_break_deducted_sec": 0.0,
+                "shift_planned_break_deducted_sec": round(_intervals_duration(_intersect_intervals(gap_all, break_iv)), 1),
                 "data_coverage_pct": 0.0,
                 "ideal_cycle_time_ms": ideal_cycle_time_ms,
                 "delta_total_count": 0,
                 "delta_good_count": 0,
                 "delta_reject_count": 0,
                 "time_conservation_error_sec": round(abs(window_span_sec - (gap_planned_sec + gap_unplanned_sec + missing_sec)), 2),
-                "formula": "OEE = Availability (Run / PlannedProduction) x Performance ((IdealCycle * DeltaTotal) / Run) x Quality (DeltaGood / (DeltaGood + DeltaReject))",
+                "formula": "OEE = Availability (Run / (Run + UnplannedStop)) x Performance ((IdealCycle * DeltaTotal) / Run) x Quality (DeltaGood / (DeltaGood + DeltaReject))",
             },
         }
 
@@ -609,7 +678,6 @@ def compute_machine_timeseries_oee_and_energy(
         else:
             stop_iv.append((t0_f, t1_f))
 
-        # Production counter deltas (only across valid observed intervals)
         delta_total += _step_delta(int(curr.get("total_count", 0)), int(nxt.get("total_count", 0)))
         delta_good += _step_delta(int(curr.get("good_count", 0)), int(nxt.get("good_count", 0)))
         delta_reject += _step_delta(int(curr.get("reject_count", 0)), int(nxt.get("reject_count", 0)))
@@ -621,16 +689,15 @@ def compute_machine_timeseries_oee_and_energy(
     run_time_sec = _intervals_duration(run_iv)
     raw_stop_sec = _intervals_duration(stop_iv)
 
-    # Exact non-overlapping resolution of downtime intervals against telemetry buckets:
-    if downtime_events is not None:
-        # 1. Observed STOP intervals: split cleanly into planned vs unplanned
-        stop_planned_iv = _intersect_intervals(stop_iv, planned_iv)
-        stop_unplanned_iv = _subtract_intervals(stop_iv, planned_iv)
-        annotated_unplanned_on_stop_sec = _intervals_duration(_intersect_intervals(stop_unplanned_iv, unplanned_iv))
+    # Exact non-overlapping resolution of downtime & shift break intervals against telemetry buckets:
+    if has_interval_inputs:
+        # 1. Observed STOP intervals: split cleanly into planned (including shift breaks) vs unplanned
+        stop_planned_iv = _intersect_intervals(stop_iv, all_planned_iv)
+        stop_unplanned_iv = _subtract_intervals(stop_iv, all_planned_iv)
 
-        # 2. Telemetry GAP intervals: only turn into confirmed downtime where explicit evidence exists!
-        gap_planned_iv = _intersect_intervals(gap_iv, planned_iv)
-        gap_after_planned = _subtract_intervals(gap_iv, planned_iv)
+        # 2. Telemetry GAP intervals: only turn into confirmed downtime where explicit evidence or scheduled break exists!
+        gap_planned_iv = _intersect_intervals(gap_iv, all_planned_iv)
+        gap_after_planned = _subtract_intervals(gap_iv, all_planned_iv)
         gap_unplanned_iv = _intersect_intervals(gap_after_planned, unplanned_iv)
         unexplained_gap_iv = _subtract_intervals(gap_after_planned, unplanned_iv)
 
@@ -638,6 +705,9 @@ def compute_machine_timeseries_oee_and_energy(
         annotated_unplanned_during_gap_sec = _intervals_duration(gap_unplanned_iv)
         unplanned_stop_sec = _intervals_duration(stop_unplanned_iv) + annotated_unplanned_during_gap_sec
         missing_data_sec = _intervals_duration(unexplained_gap_iv)
+        # Portion of non-running time covered by shift breaks (explicitly excluding overlap already in planned_iv)
+        non_run_iv = _merge_intervals(stop_iv + gap_iv)
+        shift_break_deducted_sec = _intervals_duration(_intersect_intervals(non_run_iv, break_iv))
     else:
         # Legacy scalar compatibility path (still obeys strict conservation of time & never subtracts from RUNNING)
         raw_gap_sec = _intervals_duration(gap_iv)
@@ -649,32 +719,12 @@ def compute_machine_timeseries_oee_and_energy(
         rem_gap = max(raw_gap_sec - planned_on_gap, 0.0)
         annotated_unplanned_during_gap_sec = min(max(unplanned_annotated_sec, 0.0), rem_gap)
         unplanned_stop_sec = max(raw_stop_sec - planned_on_stop, 0.0) + annotated_unplanned_during_gap_sec
-        annotated_unplanned_on_stop_sec = min(max(unplanned_annotated_sec, 0.0), max(raw_stop_sec - planned_on_stop, 0.0))
         missing_data_sec = max(rem_gap - annotated_unplanned_during_gap_sec, 0.0)
-
-    # Apply shift planned break deduction (if configured and not already covered by explicit planned downtime).
-    # Deducts only from non-running time (first from unannotated stop, then from unexplained gap) — never from RUNNING!
-    shift_break_deducted_sec = 0.0
-    if shift_planned_break_sec > 0:
-        needed_break = max(shift_planned_break_sec - planned_dt_sec, 0.0)
-        if needed_break > 0:
-            # First reclassify unannotated observed stop time as shift planned break
-            unannotated_stop = max(unplanned_stop_sec - annotated_unplanned_on_stop_sec - annotated_unplanned_during_gap_sec, 0.0)
-            from_stop = min(needed_break, unannotated_stop)
-            unplanned_stop_sec -= from_stop
-            planned_dt_sec += from_stop
-            shift_break_deducted_sec += from_stop
-            rem_break = needed_break - from_stop
-            if rem_break > 0 and missing_data_sec > 0:
-                from_gap = min(rem_break, missing_data_sec)
-                missing_data_sec -= from_gap
-                planned_dt_sec += from_gap
-                shift_break_deducted_sec += from_gap
+        shift_break_deducted_sec = 0.0
 
     observed_time_sec = run_time_sec + raw_stop_sec
     planned_production_time_sec = run_time_sec + unplanned_stop_sec
 
-    # Coverage ratio relative to total scheduled/report window
     denom_span = max(window_span_sec, observed_time_sec + missing_data_sec, 1.0)
     accounted_non_missing = run_time_sec + unplanned_stop_sec + planned_dt_sec
     coverage_pct = round(min((observed_time_sec / denom_span) * 100.0, 100.0), 1)
@@ -704,7 +754,6 @@ def compute_machine_timeseries_oee_and_energy(
     if availability is not None and performance is not None and quality is not None:
         oee = availability * performance * quality
 
-    # Check staleness if window_end is near current time
     now_ref = _to_utc(reference_now) if reference_now is not None else None
     is_stale = False
     if now_ref is not None and abs((now_ref - we).total_seconds()) <= max_gap_sec * 2:
@@ -713,7 +762,6 @@ def compute_machine_timeseries_oee_and_energy(
 
     if observed_time_sec <= 0 or oee is None or coverage_pct < 20.0:
         reliability = "INSUFFICIENT_DATA"
-        # Do NOT emit a misleading OEE if coverage is critically insufficient (< 20%)
         if coverage_pct < 20.0:
             oee = None
     elif is_stale:
@@ -733,8 +781,9 @@ def compute_machine_timeseries_oee_and_energy(
 
     energy = _compute_safe_energy(
         in_window,
+        window_span_sec=window_span_sec,
         max_gap_sec=max_gap_sec,
-        coverage_pct=coverage_pct,
+        is_stale=is_stale,
     )
 
     return {
@@ -787,6 +836,7 @@ def aggregate_plant_oee(machine_reports: list[dict[str, Any]]) -> dict[str, Any]
     total_energy_kwh = 0.0
     total_idle_kwh = 0.0
     energy_valid_machines = 0
+    energy_reliabilities: set[str] = set()
     total_samples = 0
     valid_machines = 0
     provenances: set[str] = set()
@@ -799,6 +849,8 @@ def aggregate_plant_oee(machine_reports: list[dict[str, Any]]) -> dict[str, Any]
         if nrg.get("energy_kwh") is not None:
             total_energy_kwh += float(nrg["energy_kwh"])
             energy_valid_machines += 1
+            if nrg.get("energy_reliability"):
+                energy_reliabilities.add(str(nrg["energy_reliability"]))
         if nrg.get("idle_kwh") is not None:
             total_idle_kwh += float(nrg["idle_kwh"])
         if rep.get("data_reliability") == "INSUFFICIENT_DATA" or float(bd["observed_time_sec"]) <= 0:
@@ -847,6 +899,17 @@ def aggregate_plant_oee(machine_reports: list[dict[str, Any]]) -> dict[str, Any]
     else:
         plant_provenance = "DERIVED"
 
+    if energy_valid_machines == 0:
+        plant_energy_rel = "INSUFFICIENT_DATA"
+    elif "STALE" in energy_reliabilities:
+        plant_energy_rel = "STALE"
+    elif energy_reliabilities == {"VERIFIED_METER"}:
+        plant_energy_rel = "VERIFIED_METER"
+    elif energy_reliabilities.issubset({"VERIFIED_METER", "VERIFIED_DERIVED"}):
+        plant_energy_rel = "VERIFIED_DERIVED"
+    else:
+        plant_energy_rel = "PARTIAL_DATA"
+
     return {
         "availability_pct": round(avail * 100.0, 1) if avail is not None else None,
         "performance_pct": round(perf * 100.0, 1) if perf is not None else None,
@@ -857,7 +920,7 @@ def aggregate_plant_oee(machine_reports: list[dict[str, Any]]) -> dict[str, Any]
         "machines_with_data": valid_machines,
         "total_energy_kwh": round(total_energy_kwh, 3) if energy_valid_machines > 0 else None,
         "total_idle_kwh": round(total_idle_kwh, 3) if energy_valid_machines > 0 else None,
-        "energy_reliability": "VERIFIED" if energy_valid_machines > 0 else "INSUFFICIENT_DATA",
+        "energy_reliability": plant_energy_rel,
         "audit_breakdown": {
             "sample_count": total_samples,
             "planned_production_time_sec": round(total_planned_prod, 1),

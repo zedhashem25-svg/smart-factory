@@ -69,16 +69,26 @@ def upgrade() -> None:
             dup.machine_id,
             dup.ts,
             CASE
-                WHEN dup.state_desc IS NOT DISTINCT FROM keep.state_desc
+                WHEN dup.line_id IS NOT DISTINCT FROM keep.line_id
+                 AND dup.state_desc IS NOT DISTINCT FROM keep.state_desc
                  AND dup.status IS NOT DISTINCT FROM keep.status
                  AND dup.total_count IS NOT DISTINCT FROM keep.total_count
                  AND dup.good_count IS NOT DISTINCT FROM keep.good_count
                  AND dup.reject_count IS NOT DISTINCT FROM keep.reject_count
+                 AND dup.cycle_time_ms IS NOT DISTINCT FROM keep.cycle_time_ms
                  AND dup.power_kw IS NOT DISTINCT FROM keep.power_kw
                  AND dup.current_a IS NOT DISTINCT FROM keep.current_a
                  AND dup.voltage_v IS NOT DISTINCT FROM keep.voltage_v
                  AND dup.pf IS NOT DISTINCT FROM keep.pf
                  AND dup.temp_c IS NOT DISTINCT FROM keep.temp_c
+                 AND dup.data_source IS NOT DISTINCT FROM keep.data_source
+                 AND dup.voltage_l1_v IS NOT DISTINCT FROM keep.voltage_l1_v
+                 AND dup.voltage_l2_v IS NOT DISTINCT FROM keep.voltage_l2_v
+                 AND dup.voltage_l3_v IS NOT DISTINCT FROM keep.voltage_l3_v
+                 AND dup.current_l1_a IS NOT DISTINCT FROM keep.current_l1_a
+                 AND dup.current_l2_a IS NOT DISTINCT FROM keep.current_l2_a
+                 AND dup.current_l3_a IS NOT DISTINCT FROM keep.current_l3_a
+                 AND dup.energy_kwh_total IS NOT DISTINCT FROM keep.energy_kwh_total
                 THEN 'EXACT_DUPLICATE'
                 ELSE 'PAYLOAD_CONFLICT'
             END AS conflict_type,

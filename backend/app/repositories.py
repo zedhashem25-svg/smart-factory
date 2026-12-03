@@ -150,12 +150,30 @@ class OperationalRepository:
         if dt_type not in {"PLANNED", "UNPLANNED"}:
             dt_type = "UNPLANNED"
         event_key = ev.get("event_key")
-        dur_min = max(float(ev["duration_min"]), 0.0)
-        ts_val = ev.get("ts") if isinstance(ev.get("ts"), datetime) else datetime.now(timezone.utc)
-        ended_at = ev.get("ended_at") if isinstance(ev.get("ended_at"), datetime) else ts_val
-        started_at = ev.get("started_at") if isinstance(ev.get("started_at"), datetime) else (ended_at - timedelta(minutes=dur_min))
-        if ended_at > started_at and ev.get("started_at") is not None and ev.get("ended_at") is not None:
+        dur_min = float(ev["duration_min"])
+        if dur_min <= 0.0:
+            raise ValueError("duration_min must be strictly positive.")
+        raw_start = ev.get("started_at")
+        raw_end = ev.get("ended_at")
+        if isinstance(raw_start, datetime) and isinstance(raw_end, datetime):
+            if raw_end <= raw_start:
+                raise ValueError("ended_at must be strictly after started_at.")
+            started_at = raw_start
+            ended_at = raw_end
             dur_min = round((ended_at - started_at).total_seconds() / 60.0, 2)
+            ts_val = ended_at
+        elif isinstance(raw_start, datetime) and raw_end is None:
+            started_at = raw_start
+            ended_at = raw_start + timedelta(minutes=dur_min)
+            ts_val = ended_at
+        elif raw_start is None and isinstance(raw_end, datetime):
+            ended_at = raw_end
+            started_at = raw_end - timedelta(minutes=dur_min)
+            ts_val = ended_at
+        else:
+            ts_val = ev.get("ts") if isinstance(ev.get("ts"), datetime) else datetime.now(timezone.utc)
+            ended_at = ts_val
+            started_at = ended_at - timedelta(minutes=dur_min)
         with db_connection() as conn:
             row = conn.execute(
                 """
@@ -346,6 +364,35 @@ class OperationalRepository:
                 return str(row["timezone_name"])
             return "UTC"
 
+    def _load_shift_breaks_map(self, conn: Any, *, branch_id: str | None = None) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        if branch_id is not None:
+            b_rows = conn.execute(
+                """
+                SELECT branch_id, shift_code, break_name, start_time_local, end_time_local
+                FROM shift_breaks
+                WHERE branch_id = %s
+                ORDER BY start_time_local ASC, id ASC
+                """,
+                (branch_id,),
+            ).fetchall()
+        else:
+            b_rows = conn.execute(
+                """
+                SELECT branch_id, shift_code, break_name, start_time_local, end_time_local
+                FROM shift_breaks
+                ORDER BY branch_id ASC, shift_code ASC, start_time_local ASC, id ASC
+                """
+            ).fetchall()
+        out: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for br in b_rows:
+            key = (str(br["branch_id"]), str(br["shift_code"]))
+            out.setdefault(key, []).append({
+                "break_name": str(br["break_name"]),
+                "start_time_local": str(br["start_time_local"]),
+                "end_time_local": str(br["end_time_local"]),
+            })
+        return out
+
     def get_shift(self, shift_code: str, *, branch_id: str | None) -> dict[str, Any] | None:
         with db_connection() as conn:
             if branch_id is not None:
@@ -360,10 +407,12 @@ class OperationalRepository:
                 ).fetchone()
             if row is None:
                 return None
+            b_map = self._load_shift_breaks_map(conn, branch_id=str(row["branch_id"]))
             return {
                 **dict(row),
                 "start_time_local": str(row["start_time_local"]),
                 "end_time_local": str(row["end_time_local"]),
+                "breaks": b_map.get((str(row["branch_id"]), str(row["shift_code"])), []),
                 "updated_at": row["updated_at"].isoformat() if hasattr(row["updated_at"], "isoformat") else str(row["updated_at"]),
             }
 
@@ -408,11 +457,13 @@ class OperationalRepository:
                 ).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM shifts ORDER BY branch_id ASC, start_time_local ASC").fetchall()
+            b_map = self._load_shift_breaks_map(conn, branch_id=branch_id)
             return [
                 {
                     **dict(r),
                     "start_time_local": str(r["start_time_local"]),
                     "end_time_local": str(r["end_time_local"]),
+                    "breaks": b_map.get((str(r["branch_id"]), str(r["shift_code"])), []),
                     "updated_at": r["updated_at"].isoformat() if hasattr(r["updated_at"], "isoformat") else str(r["updated_at"]),
                 }
                 for r in rows
@@ -448,10 +499,33 @@ class OperationalRepository:
                     bool(shift.get("active", True)),
                 ),
             ).fetchone()
+            if shift.get("breaks") is not None:
+                conn.execute(
+                    "DELETE FROM shift_breaks WHERE branch_id = %s AND shift_code = %s",
+                    (branch_id, shift["shift_code"]),
+                )
+                for br in shift["breaks"]:
+                    conn.execute(
+                        """
+                        INSERT INTO shift_breaks (branch_id, shift_code, break_name, start_time_local, end_time_local)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (branch_id, shift_code, start_time_local, end_time_local) DO UPDATE SET
+                            break_name = EXCLUDED.break_name
+                        """,
+                        (
+                            branch_id,
+                            shift["shift_code"],
+                            str(br.get("break_name") or "Planned Break"),
+                            br["start_time_local"],
+                            br["end_time_local"],
+                        ),
+                    )
+            b_map = self._load_shift_breaks_map(conn, branch_id=branch_id)
             return {
                 **dict(row),
                 "start_time_local": str(row["start_time_local"]),
                 "end_time_local": str(row["end_time_local"]),
+                "breaks": b_map.get((branch_id, str(row["shift_code"])), []),
                 "updated_at": row["updated_at"].isoformat() if hasattr(row["updated_at"], "isoformat") else str(row["updated_at"]),
             }
 
