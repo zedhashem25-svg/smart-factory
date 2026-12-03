@@ -1,0 +1,88 @@
+/* ==========================================================================
+   Smart Factory — Unified Industrial Design System Tokens
+   Calm, high-contrast, control-room ready (Dark default + Light theme)
+   ========================================================================== */
+
+:root {
+  --font-sans: "Segoe UI", Tahoma, Inter, system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Spacing scale */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Industrial Semantic Status Colors (Consistent across all modules) */
+  --st-running: #10b981;
+  --st-running-bg: rgba(16, 185, 129, 0.14);
+  --st-running-border: rgba(16, 185, 129, 0.35);
+
+  --st-idle: #f59e0b;
+  --st-idle-bg: rgba(245, 158, 11, 0.14);
+  --st-idle-border: rgba(245, 158, 11, 0.35);
+
+  --st-fault: #ef4444;
+  --st-fault-bg: rgba(239, 68, 68, 0.15);
+  --st-fault-border: rgba(239, 68, 68, 0.38);
+
+  --st-offline: #64748b;
+  --st-offline-bg: rgba(100, 116, 139, 0.16);
+  --st-offline-border: rgba(100, 116, 139, 0.35);
+
+  --st-info: #0ea5e9;
+  --st-info-bg: rgba(14, 165, 233, 0.14);
+  --st-info-border: rgba(14, 165, 233, 0.35);
+
+  --st-demo: #a855f7;
+  --st-demo-bg: rgba(168, 85, 247, 0.14);
+  --st-demo-border: rgba(168, 85, 247, 0.35);
+
+  --sidebar-width: 264px;
+  --sidebar-collapsed: 70px;
+  --topbar-height: 58px;
+}
+
+.theme-dark {
+  --bg-app: #060d17;
+  --bg-sidebar: #091321;
+  --bg-topbar: #0a1626;
+  --bg-surface: #0d1c30;
+  --bg-surface-2: #0a1524;
+  --bg-hover: rgba(148, 163, 184, 0.08);
+  --border-subtle: #162a42;
+  --border-strong: #233e5e;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94adc7;
+  --text-muted: #6c87a3;
+  --accent: #0ea5e9;
+  --accent-hover: #38bdf8;
+  --accent-soft: rgba(14, 165, 233, 0.14);
+  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.22);
+}
+
+.theme-light {
+  --bg-app: #f1f5f9;
+  --bg-sidebar: #0f172a;
+  --bg-topbar: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f8fafc;
+  --bg-hover: rgba(15, 23, 42, 0.04);
+  --border-subtle: #dbe4ee;
+  --border-strong: #cbd5e1;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --accent-soft: rgba(2, 132, 199, 0.11);
+  --shadow-card: 0 1px 4px rgba(15, 23, 42, 0.06);
+}
