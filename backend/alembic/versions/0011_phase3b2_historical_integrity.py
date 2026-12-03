@@ -82,7 +82,9 @@ def upgrade() -> None:
                    payload_json ?& ARRAY[
                        'line_id', 'state_desc', 'status', 'total_count', 'good_count',
                        'reject_count', 'cycle_time_ms', 'power_kw', 'current_a',
-                       'voltage_v', 'pf', 'temp_c', 'data_source'
+                       'voltage_v', 'pf', 'temp_c', 'data_source',
+                       'voltage_l1_v', 'voltage_l2_v', 'voltage_l3_v',
+                       'current_l1_a', 'current_l2_a', 'current_l3_a', 'energy_kwh_total'
                    ]
                )
         ),
@@ -189,34 +191,10 @@ def upgrade() -> None:
         ON downtime_integrity_audit (branch_id, downtime_event_id)
     """)
 
-    # 2a. If any historical downtime row was previously mutated by pre-3B.2 migration 0010 without an audit record
-    # (detectable when ended_at > ts + 1 second and no REPAIRED_WITH_ORIGINAL_PRESERVED audit exists),
-    # record it honestly as UNRECOVERABLE_PRIOR_MUTATION without fabricating original_ended_at!
-    op.execute("""
-        INSERT INTO downtime_integrity_audit (
-            downtime_event_id, branch_id,
-            original_started_at, original_ended_at, original_duration_min,
-            corrected_started_at, corrected_ended_at, corrected_duration_min,
-            integrity_status, reason, migration_ref
-        )
-        SELECT
-            d.id, d.branch_id,
-            d.started_at, NULL, d.duration_min,
-            d.started_at, d.ended_at, d.duration_min,
-            'UNRECOVERABLE_PRIOR_MUTATION',
-            'Row ended_at exceeds event ts without a pre-repair audit record; likely mutated by legacy migration 0010 prior to Phase 3B.2. Original ended_at cannot be recovered without an external backup.',
-            '0011_phase3b2_historical_integrity'
-        FROM downtime_events d
-        WHERE d.ended_at IS NOT NULL
-          AND d.ts IS NOT NULL
-          AND d.ended_at > d.ts + INTERVAL '1 second'
-          AND NOT EXISTS (
-              SELECT 1 FROM downtime_integrity_audit a
-              WHERE a.downtime_event_id = d.id
-                AND a.integrity_status = 'REPAIRED_WITH_ORIGINAL_PRESERVED'
-          )
-        ON CONFLICT (downtime_event_id, migration_ref) DO NOTHING
-    """)
+    # 2a. Evidence-Based Policy (Phase 3B.3):
+    # Do NOT classify any downtime row as mutated based on an unproven heuristic (such as `ended_at > ts + 1s`),
+    # because legitimate application workflows can produce ended_at > ts. Without a pre-repair audit record
+    # or external backup/WAL, prior un-audited mutations are non-provable at row level and must NOT be guessed.
 
 
 def downgrade() -> None:

@@ -291,18 +291,15 @@ def test_phase3b2_downtime_historical_audit_and_full_0007_to_0011_migration() ->
             assert repaired_audit["original_ended_at"] == orig_end
             assert repaired_audit["corrected_ended_at"] == orig_start + timedelta(minutes=12)
 
-            # Prior un-audited mutation flagged honestly as UNRECOVERABLE_PRIOR_MUTATION with original_ended_at IS NULL
-            unrec_audit = conn.execute(
+            # Row 3 with ended_at > ts MUST NOT be falsely flagged by an unproven heuristic (Phase 3B.3)
+            false_pos_audit = conn.execute(
                 """
                 SELECT a.* FROM downtime_integrity_audit a
                 JOIN downtime_events d ON d.id = a.downtime_event_id
                 WHERE d.note = 'prior_mut'
                 """
             ).fetchone()
-            assert unrec_audit is not None
-            assert unrec_audit["branch_id"] == "f1"
-            assert unrec_audit["integrity_status"] == "UNRECOVERABLE_PRIOR_MUTATION"
-            assert unrec_audit["original_ended_at"] is None
+            assert false_pos_audit is None
 
             # New invalid insert MUST be rejected by PostgreSQL CHECK constraint!
             with pytest.raises(psycopg.errors.CheckViolation):
