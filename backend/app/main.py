@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import urllib.request
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,17 @@ from app.auth import (
     login_ip_limiter,
 )
 from app.commercial import CommercialStore, calculate_factory_roi
-from app.db import DatabaseIntegrityError, DatabaseUnavailableError, db_connection, is_db_configured
+from app.db import (
+    DatabaseIntegrityError,
+    DatabaseUnavailableError,
+    close_db_pool,
+    db_connection,
+    get_pool_stats,
+    init_db_pool,
+    is_db_configured,
+)
+from app.runtime_obs import CorrelationIdMiddleware, RuntimeHealthTracker, log_event
+from app.spool import SpoolBuffer
 from app.enterprise import EnterpriseEngine
 from app.oee_engine import (
     aggregate_plant_oee,
@@ -76,7 +87,54 @@ FLUSH_INTERVAL_SEC = float(os.getenv("FLUSH_INTERVAL_SEC", "5"))
 IDEAL_CYCLE_TIME_MS = float(os.getenv("IDEAL_CYCLE_TIME_MS", "4000.0"))
 PLC_STALE_TIMEOUT_SEC = float(os.getenv("PLC_STALE_TIMEOUT_SEC", "15.0"))
 
-app = FastAPI(title="Smart Factory On-Premises API", version="3.0.1-phase3a")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global event_loop, flush_task
+    event_loop = asyncio.get_running_loop()
+    pool_ok = await asyncio.to_thread(init_db_pool)
+    if pool_ok:
+        runtime_health.record_ok("postgres", **get_pool_stats())
+    await asyncio.to_thread(spool.init)
+    await asyncio.to_thread(load_state_from_db)
+    flush_task = asyncio.create_task(spool_flush_loop())
+    start_mqtt()
+    log_event(
+        "INFO",
+        "backend.startup",
+        version=_app.version,
+        branch_id=LOCAL_BRANCH_ID,
+        db_pooled=pool_ok,
+        mqtt_tls=MQTT_TLS,
+    )
+    try:
+        await asyncio.to_thread(
+            audit.record,
+            actor="system",
+            role="system_admin",
+            action="system:startup",
+            resource="sf-backend",
+            outcome="ALLOWED",
+            detail=f"Started Smart Factory API v{_app.version} (Phase 3C Lifespan + DB Pool + Hardened Edge Spool)",
+        )
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        if flush_task is not None:
+            flush_task.cancel()
+            try:
+                await flush_task
+            except asyncio.CancelledError:
+                pass
+            flush_task = None
+        stop_mqtt()
+        await asyncio.to_thread(close_db_pool)
+        log_event("INFO", "backend.shutdown", branch_id=LOCAL_BRANCH_ID)
+
+
+app = FastAPI(title="Smart Factory On-Premises API", version="3.3.0-phase3c", lifespan=lifespan)
+app.add_middleware(CorrelationIdMiddleware)
 
 
 @app.exception_handler(DatabaseUnavailableError)
@@ -257,88 +315,8 @@ class ConnectionHub:
             self.disconnect(client)
 
 
-class SpoolBuffer:
-    """Durable SQLite store-and-forward queue for zero-data-loss retries."""
-
-    def __init__(self, db_path: str) -> None:
-        self.db_path = db_path
-        self._lock = threading.Lock()
-        self._ready = False
-
-    def init(self) -> None:
-        try:
-            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-            with self._lock, sqlite3.connect(self.db_path) as conn:
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS retry_spool (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        target TEXT NOT NULL,
-                        payload TEXT NOT NULL,
-                        created_at TEXT NOT NULL
-                    )
-                """)
-                conn.commit()
-            self._ready = True
-        except Exception:
-            self._ready = False
-
-    def enqueue(self, target: str, item: Telemetry) -> None:
-        if not self._ready:
-            self.init()
-        if not self._ready:
-            return
-        try:
-            payload = json.dumps(item.model_dump(mode="json"))
-            now = datetime.now(timezone.utc).isoformat()
-            with self._lock, sqlite3.connect(self.db_path) as conn:
-                conn.execute(
-                    "INSERT INTO retry_spool (target, payload, created_at) VALUES (?, ?, ?)",
-                    (target, payload, now),
-                )
-                conn.commit()
-        except Exception:
-            return
-
-    def count(self) -> dict[str, int]:
-        if not self._ready:
-            return {"postgres": 0, "victoriametrics": 0, "total": 0}
-        try:
-            with self._lock, sqlite3.connect(self.db_path) as conn:
-                rows = conn.execute(
-                    "SELECT target, COUNT(*) FROM retry_spool GROUP BY target"
-                ).fetchall()
-            by_target = {target: int(cnt) for target, cnt in rows}
-            pg = by_target.get("postgres", 0)
-            vm = by_target.get("victoriametrics", 0)
-            return {"postgres": pg, "victoriametrics": vm, "total": pg + vm}
-        except Exception:
-            return {"postgres": 0, "victoriametrics": 0, "total": 0}
-
-    def fetch_batch(self, limit: int = 100) -> list[tuple[int, str, str]]:
-        if not self._ready:
-            return []
-        try:
-            with self._lock, sqlite3.connect(self.db_path) as conn:
-                return conn.execute(
-                    "SELECT id, target, payload FROM retry_spool ORDER BY id ASC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-        except Exception:
-            return []
-
-    def delete_ids(self, ids: list[int]) -> None:
-        if not ids or not self._ready:
-            return
-        placeholders = ",".join("?" for _ in ids)
-        try:
-            with self._lock, sqlite3.connect(self.db_path) as conn:
-                conn.execute(f"DELETE FROM retry_spool WHERE id IN ({placeholders})", ids)
-                conn.commit()
-        except Exception:
-            return
-
-
 hub = ConnectionHub()
+runtime_health = RuntimeHealthTracker()
 spool = SpoolBuffer(BUFFER_DB_PATH)
 auth_store = AuthStore()
 repo = OperationalRepository()
@@ -477,18 +455,25 @@ def flush_spool_once() -> int:
     if not batch:
         return 0
     delivered: list[int] = []
+    flush_error: str | None = None
     for row_id, target, payload in batch:
         try:
             item = Telemetry.model_validate(json.loads(payload))
-        except Exception:
-            delivered.append(row_id)
+        except Exception as exc:
+            spool.move_to_dead_letter(row_id, target, payload, f"Invalid JSON/Telemetry: {type(exc).__name__}")
             continue
         ok = db_write_raw(item) if target == "postgres" else vm_write_raw(item)
         if ok:
             delivered.append(row_id)
         else:
+            spool.mark_retry_failed(row_id)
+            flush_error = f"{target}_write_failed"
+            log_event("WARNING", "spool.flush_retry_failed", target=target, row_id=row_id, machine_id=item.machine_id)
             break
     spool.delete_ids(delivered)
+    spool.record_flush_result(len(delivered), error=flush_error)
+    if delivered:
+        log_event("INFO", "spool.flushed", delivered=len(delivered), remaining=spool.count()["total"])
     return len(delivered)
 
 
@@ -547,9 +532,22 @@ def mqtt_on_connect(client, _userdata, _flags, rc, _properties=None) -> None:
     global mqtt_state
     if rc == 0:
         mqtt_state = "connected"
-        client.subscribe("factory/+/line/+/machine/+/telemetry", qos=1)
+        # Strict branch-scoped subscriptions (never wildcard across other branches!)
+        client.subscribe(f"factory/{LOCAL_BRANCH_ID}/line/+/machine/+/telemetry", qos=1)
+        client.subscribe(f"factory/{LOCAL_BRANCH_ID}/gateway/status", qos=1)
+        runtime_health.record_ok("mqtt", broker=MQTT_BROKER, port=MQTT_PORT, tls=MQTT_TLS, branch_id=LOCAL_BRANCH_ID)
     else:
         mqtt_state = f"error:{rc}"
+        runtime_health.record_state("mqtt", "UNAVAILABLE", error=f"MQTT connect failed rc={rc}")
+
+
+def mqtt_on_disconnect(_client, _userdata, rc, _properties=None) -> None:
+    global mqtt_state
+    if rc != 0:
+        mqtt_state = "recovering"
+        runtime_health.record_mqtt_disconnect(int(rc))
+    else:
+        mqtt_state = "stopped"
 
 
 def mqtt_on_message(_client, _userdata, message) -> None:
@@ -557,7 +555,19 @@ def mqtt_on_message(_client, _userdata, message) -> None:
         return
     try:
         raw = json.loads(message.payload.decode())
+        # Enforce branch isolation at MQTT ingestion boundary
+        msg_branch = str(raw.get("factory_id") or LOCAL_BRANCH_ID)
+        if msg_branch != LOCAL_BRANCH_ID:
+            log_event(
+                "WARNING",
+                "mqtt.cross_branch_rejected",
+                expected_branch=LOCAL_BRANCH_ID,
+                received_branch=msg_branch,
+                topic=getattr(message, "topic", ""),
+            )
+            return
         if raw.get("event") == "GATEWAY_LWT" or raw.get("machine_id") in {"GATEWAY", "ALL", "*"}:
+            log_event("WARNING", "gateway.lwt_received", branch_id=msg_branch, topic=getattr(message, "topic", ""))
             affected = handle_gateway_lwt(raw)
             for m_id in affected:
                 asyncio.run_coroutine_threadsafe(
@@ -566,8 +576,10 @@ def mqtt_on_message(_client, _userdata, message) -> None:
                 )
             return
         item = Telemetry.model_validate(raw)
+        runtime_health.record_mqtt_rx(item.machine_id, item.factory_id)
         asyncio.run_coroutine_threadsafe(_ingest_internal(item, source="mqtt"), event_loop)
-    except Exception:
+    except Exception as exc:
+        log_event("WARNING", "mqtt.message_parse_error", error=type(exc).__name__)
         return
 
 
@@ -575,11 +587,14 @@ def start_mqtt() -> None:
     global mqtt_client, mqtt_state
     if mqtt is None:
         mqtt_state = "library-missing"
+        runtime_health.record_state("mqtt", "UNAVAILABLE", error="paho-mqtt not installed")
         return
     try:
-        mqtt_client = mqtt.Client(client_id="sf-backend-ingestion")
+        mqtt_client = mqtt.Client(client_id=f"sf-backend-{LOCAL_BRANCH_ID}", clean_session=False)
         mqtt_client.on_connect = mqtt_on_connect
+        mqtt_client.on_disconnect = mqtt_on_disconnect
         mqtt_client.on_message = mqtt_on_message
+        mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
         if MQTT_USERNAME:
             mqtt_client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
         if MQTT_TLS:
@@ -588,67 +603,143 @@ def start_mqtt() -> None:
         mqtt_client.connect_async(MQTT_BROKER, MQTT_PORT, keepalive=30)
         mqtt_client.loop_start()
         mqtt_state = "connecting"
-    except Exception:
+        runtime_health.record_state("mqtt", "RECOVERING", error="Connecting to broker")
+    except Exception as exc:
         mqtt_state = "unavailable"
+        runtime_health.record_state("mqtt", "UNAVAILABLE", error=type(exc).__name__)
 
 
 def stop_mqtt() -> None:
     global mqtt_client, mqtt_state
     if mqtt_client is not None:
-        mqtt_client.loop_stop()
-        mqtt_client.disconnect()
+        try:
+            mqtt_client.loop_stop()
+            mqtt_client.disconnect()
+        except Exception:
+            pass
     mqtt_state = "stopped"
 
 
-@app.on_event("startup")
-async def startup() -> None:
-    global event_loop, flush_task
-    event_loop = asyncio.get_running_loop()
-    await asyncio.to_thread(spool.init)
-    await asyncio.to_thread(load_state_from_db)
-    flush_task = asyncio.create_task(spool_flush_loop())
-    start_mqtt()
-    await asyncio.to_thread(
-        audit.record,
-        actor="system",
-        role="system_admin",
-        action="system:startup",
-        resource="sf-backend",
-        outcome="ALLOWED",
-        detail=f"Started MINJ Commercial API v{app.version} in strict-read-only mode",
+def _probe_postgres() -> tuple[bool, dict[str, Any]]:
+    pool_stats = get_pool_stats()
+    if not is_db_configured():
+        runtime_health.record_state("postgres", "UNAVAILABLE", error="DATABASE_URL not configured")
+        return False, pool_stats
+    try:
+        with db_connection(timeout=2, as_dict=False) as conn:
+            conn.execute("SELECT 1")
+        pool_stats = get_pool_stats()
+        runtime_health.record_ok("postgres", **pool_stats)
+        return True, pool_stats
+    except Exception as exc:
+        runtime_health.record_state("postgres", "UNAVAILABLE", error=type(exc).__name__)
+        return False, pool_stats
+
+
+def _compute_overall_runtime_status(db_ok: bool, spool_st: dict[str, Any], services: dict[str, Any]) -> str:
+    if not db_ok:
+        return "UNAVAILABLE"
+    statuses = [
+        services["postgres"]["status"],
+        services["mqtt"]["status"],
+        services["nodered"]["status"],
+        spool_st["status"],
+    ]
+    if any(s == "UNAVAILABLE" for s in statuses):
+        return "DEGRADED"
+    if any(s == "RECOVERING" for s in statuses):
+        return "RECOVERING"
+    if any(s == "DEGRADED" for s in statuses):
+        return "DEGRADED"
+    return "HEALTHY"
+
+
+@app.get("/ready")
+def readiness() -> JSONResponse:
+    """Strict readiness probe: returns HTTP 200 ONLY when PostgreSQL is healthy, else HTTP 503."""
+    db_ok, pool_stats = _probe_postgres()
+    if not db_ok:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ready": False,
+                "status": "UNAVAILABLE",
+                "database": "UNAVAILABLE",
+                "branch_id": LOCAL_BRANCH_ID,
+            },
+        )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ready": True,
+            "status": "HEALTHY",
+            "database": "HEALTHY",
+            "branch_id": LOCAL_BRANCH_ID,
+            "db_pool": pool_stats,
+        },
     )
-
-
-@app.on_event("shutdown")
-async def shutdown() -> None:
-    if flush_task is not None:
-        flush_task.cancel()
-    stop_mqtt()
 
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    db_ok = False
-    if is_db_configured():
-        try:
-            with db_connection(timeout=1, as_dict=False) as conn:
-                conn.execute("SELECT 1")
-            db_ok = True
-        except Exception:
-            pass
-    spool_counts = spool.count()
+    db_ok, pool_stats = _probe_postgres()
+    runtime_health.probe_nodered()
+    spool_st = spool.stats()
+    runtime_health.record_state("edge_spool", spool_st["status"], error=spool_st.get("last_flush_error"))
+    services = runtime_health.snapshot()
+    overall = _compute_overall_runtime_status(db_ok, spool_st, services)
     return {
         "status": "ok" if db_ok else "degraded",
+        "runtime_status": overall,
         "service": "smart-factory-api",
         "version": app.version,
         "branch_id": LOCAL_BRANCH_ID,
         "database": "up" if db_ok else "degraded",
+        "db_pool": pool_stats,
         "mqtt": mqtt_state,
         "mqtt_tls": MQTT_TLS,
         "machines": len(latest),
-        "spool_pending": spool_counts["total"],
+        "spool_pending": spool_st["total_pending"],
+        "edge_spool": spool_st,
+        "services": services,
         "safety_mode": "strict-read-only",
         "plc_watchdog_timeout_sec": runtime_settings["plc_stale_timeout_sec"],
+    }
+
+
+@app.get("/api/v1/system/runtime")
+def system_runtime_endpoint(
+    principal: Principal = Depends(require_permission("telemetry:read", auth_store, audit)),
+) -> dict[str, Any]:
+    """Authenticated operational visibility endpoint for Factory Ops UI (branch-scoped)."""
+    eff_branch = principal.effective_branch()
+    h = health()
+    scoped_items = _scoped_latest_items(eff_branch)
+    now_utc = datetime.now(timezone.utc)
+    machine_sources = []
+    for item in sorted(scoped_items, key=lambda x: x.machine_id):
+        age_sec = round(max((now_utc - item.ts.astimezone(timezone.utc)).total_seconds(), 0.0), 1)
+        is_disc = item.state_desc.upper() == "DISCONNECTED" or item.status == -1
+        m_status = "UNAVAILABLE" if is_disc else ("DEGRADED" if age_sec > runtime_settings["plc_stale_timeout_sec"] else "HEALTHY")
+        machine_sources.append({
+            "machine_id": item.machine_id,
+            "factory_id": item.factory_id,
+            "state_desc": item.state_desc,
+            "data_source": item.data_source,
+            "last_rx_at": item.ts.isoformat(),
+            "age_sec": age_sec,
+            "status": m_status,
+        })
+    return {
+        "branch_id": eff_branch or LOCAL_BRANCH_ID,
+        "runtime_status": h["runtime_status"],
+        "version": h["version"],
+        "safety_mode": h["safety_mode"],
+        "plc_watchdog_timeout_sec": h["plc_watchdog_timeout_sec"],
+        "services": h["services"],
+        "db_pool": h["db_pool"],
+        "edge_spool": h["edge_spool"],
+        "machine_sources": machine_sources,
     }
 
 

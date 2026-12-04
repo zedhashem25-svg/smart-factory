@@ -12,8 +12,15 @@ services:
       - ./deploy/mosquitto/certs:/mosquitto/config/certs:ro
       - mosquitto-data:/mosquitto/data
       - mosquitto-log:/mosquitto/log
+    healthcheck:
+      test: ["CMD-SHELL", "pidof mosquitto >/dev/null && nc -z 127.0.0.1 8883"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - sf-internal
+
   postgres:
     image: postgres:16
     container_name: sf-postgres
@@ -24,8 +31,15 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-smartfactor} -d ${POSTGRES_DB:-smartfactor}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
     networks:
       - sf-internal
+
   victoriametrics:
     image: victoriametrics/victoria-metrics:latest
     container_name: sf-victoriametrics
@@ -33,26 +47,50 @@ services:
     command: -retentionPeriod=30d
     volumes:
       - vm-data:/victoria-metrics-data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8428/health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - sf-internal
+
   nodered:
     image: nodered/node-red:latest
     container_name: sf-nodered
     restart: unless-stopped
+    environment:
+      NODERED_ADMIN_USER: ${NODERED_ADMIN_USER:-sf-edge-admin}
+      NODERED_ADMIN_PASS_HASH: ${NODERED_ADMIN_PASS_HASH:-}
+      NODERED_CREDENTIAL_SECRET: ${NODERED_CREDENTIAL_SECRET:-}
+      NODERED_LOG_LEVEL: ${NODERED_LOG_LEVEL:-info}
     ports:
-      - "1880:1880"
+      - "127.0.0.1:1880:1880"
     volumes:
       - ./deploy/nodered:/data
       - ./deploy/mosquitto/certs/ca.crt:/data/certs/ca.crt:ro
-    depends_on: [mosquitto]
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"require('http').get('http://127.0.0.1:1880/auth/login', r => process.exit((r.statusCode===200||r.statusCode===401)?0:1)).on('error', () => process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - sf-internal
+
   backend:
     build: ./backend
     container_name: sf-backend
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-smartfactor}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-smartfactor}
+      DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-2}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-16}
+      DB_POOL_TIMEOUT_SEC: ${DB_POOL_TIMEOUT_SEC:-5.0}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,https://localhost:3443,http://localhost:5173}
       LOCAL_BRANCH_ID: ${LOCAL_BRANCH_ID:-f1}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
@@ -64,15 +102,30 @@ services:
       MQTT_TLS: "true"
       MQTT_CA_FILE: /run/mqtt-certs/ca.crt
       VM_URL: http://victoriametrics:8428
+      NODERED_HEALTH_URL: http://nodered:1880/auth/login
       BUFFER_DB_PATH: /var/lib/smartfactor/spool.db
+      SPOOL_MAX_ROWS: ${SPOOL_MAX_ROWS:-50000}
     volumes:
       - ./deploy/mosquitto/certs/ca.crt:/run/mqtt-certs/ca.crt:ro
       - backend-spool:/var/lib/smartfactor
     ports:
       - "8000:8000"
-    depends_on: [postgres, mosquitto, victoriametrics]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+      victoriametrics:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3); exit(0 if r.status==200 else 1)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - sf-internal
+
   frontend:
     build: ./frontend
     container_name: sf-frontend
@@ -82,9 +135,18 @@ services:
     ports:
       - "3000:80"
       - "3443:443"
-    depends_on: [backend]
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     networks:
       - sf-internal
+
   grafana:
     image: grafana/grafana-oss:latest
     container_name: sf-grafana
@@ -101,7 +163,11 @@ services:
       - grafana-data:/var/lib/grafana
     ports:
       - "3001:3000"
-    depends_on: [victoriametrics, postgres]
+    depends_on:
+      victoriametrics:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
     networks:
       - sf-internal
 

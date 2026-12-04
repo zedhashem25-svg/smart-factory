@@ -1,0 +1,16 @@
+# Smart Factory Branch-Scoped Mosquitto ACL Template (Phase 3C)
+# Copy to deploy/mosquitto/acl and substitute branch_id (default: f1) per autonomous branch server.
+# Policy:
+# - Strict least-privilege: publisher cannot read other branches; backend is read-only subscriber.
+# - No global `#` or cross-branch `+` wildcards.
+# - PLC Read-Only: backend has NO publish permissions on any telemetry or control topic.
+
+# Node-RED Edge Gateway (Branch f1): publish-only to Branch f1 telemetry & gateway LWT
+user sf-nodered
+topic write factory/f1/line/+/machine/+/telemetry
+topic write factory/f1/gateway/status
+
+# Backend Ingestion Service (Branch f1): subscribe-only to Branch f1 telemetry & gateway LWT
+user sf-backend
+topic read factory/f1/line/+/machine/+/telemetry
+topic read factory/f1/gateway/status

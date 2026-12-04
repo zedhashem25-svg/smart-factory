@@ -34,6 +34,21 @@ export function AdminSettingsPage({ suite, currentUser, lang, activeTab, onChang
   });
   const [pwForm, setPwForm] = useState({ current_password: '', new_password: '' });
   const [busy, setBusy] = useState(false);
+  const [runtime, setRuntime] = useState(null);
+
+  const loadRuntime = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/system/runtime', {
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'SmartFactory' },
+      });
+      if (res.ok) {
+        setRuntime(await res.json());
+      }
+    } catch {
+      // handled gracefully
+    }
+  }, []);
 
   const loadUsers = useCallback(async () => {
     if (!canManageUsers) return;
@@ -50,7 +65,10 @@ export function AdminSettingsPage({ suite, currentUser, lang, activeTab, onChang
     if (tab === 'security' && canManageUsers) {
       loadUsers();
     }
-  }, [tab, canManageUsers, loadUsers]);
+    if (tab === 'health') {
+      loadRuntime();
+    }
+  }, [tab, canManageUsers, loadUsers, loadRuntime]);
 
   const handleCreateUser = async (e) => {
     e.preventDefault();
@@ -140,29 +158,110 @@ export function AdminSettingsPage({ suite, currentUser, lang, activeTab, onChang
         </div>
       )}
 
-      {tab === 'health' && (
-        <section className="sf-card">
-          <div className="sf-card-head">
-            <div>
-              <h2>{isAr ? 'حالة عقدة الفرع وطابور عدم فقد البيانات' : 'Branch Node Health & Store-and-Forward Spool'}</h2>
-            </div>
-            <DataSourceBadge type="NOT_CONFIGURED" lang={lang} customLabel={isAr ? 'النسخ الاحتياطي الآلي غير منفذ بعد' : 'Auto-Backup Not Implemented'} />
+      {tab === 'health' && (() => {
+        const svcMap = runtime?.services || health.services || {};
+        const pool = runtime?.db_pool || health.db_pool || {};
+        const sp = runtime?.edge_spool || health.edge_spool || {};
+        const overall = runtime?.runtime_status || health.runtime_status || 'UNAVAILABLE';
+        const mSources = runtime?.machine_sources || [];
+        const toneOf = (st) => (st === 'HEALTHY' ? 'running' : st === 'RECOVERING' || st === 'DEGRADED' ? 'idle' : 'fault');
+        return (
+          <div className="sf-stack" style={{ gap: 16 }}>
+            <section className="sf-card">
+              <div className="sf-card-head">
+                <div>
+                  <h2>{isAr ? 'حالة الخدمات التشغيلية و Store-and-Forward (Phase 3C)' : 'Operational Service Health & Store-and-Forward (Phase 3C)'}</h2>
+                </div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <StatusBadge label={overall} tone={toneOf(overall)} />
+                  <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={loadRuntime}>
+                    {isAr ? 'تحديث' : 'Refresh'}
+                  </button>
+                </div>
+              </div>
+              <div className="sf-kv-list">
+                <div className="sf-kv-row">
+                  <span>Backend API ({health.version || '—'})</span>
+                  <StatusBadge label={svcMap.backend?.status || 'HEALTHY'} tone={toneOf(svcMap.backend?.status || 'HEALTHY')} />
+                </div>
+                <div className="sf-kv-row">
+                  <span>PostgreSQL 16 Pool</span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <span className="txt-muted" style={{ fontSize: 12 }} dir="ltr">
+                      {pool.pooled ? `pool ${pool.pool_available}/${pool.pool_size} (max ${pool.max_size})` : 'direct'} · {fmt(oee.samples, 0)} rows
+                    </span>
+                    <StatusBadge label={svcMap.postgres?.status || 'UNAVAILABLE'} tone={toneOf(svcMap.postgres?.status)} />
+                  </div>
+                </div>
+                <div className="sf-kv-row">
+                  <span>Mosquitto MQTTS 8883</span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <span className="txt-muted" style={{ fontSize: 12 }} dir="ltr">
+                      {svcMap.mqtt?.last_rx_at ? `last rx: ${String(svcMap.mqtt.last_rx_at).slice(11, 19)}Z` : 'no rx yet'} · disconnects: {svcMap.mqtt?.disconnects || 0}
+                    </span>
+                    <StatusBadge label={svcMap.mqtt?.status || 'UNAVAILABLE'} tone={toneOf(svcMap.mqtt?.status)} />
+                  </div>
+                </div>
+                <div className="sf-kv-row">
+                  <span>Node-RED Edge Gateway (Auth Protected)</span>
+                  <StatusBadge label={svcMap.nodered?.status || 'UNAVAILABLE'} tone={toneOf(svcMap.nodered?.status)} />
+                </div>
+                <div className="sf-kv-row">
+                  <span>SQLite Store-and-Forward Spool</span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <span className="txt-muted" style={{ fontSize: 12 }} dir="ltr">
+                      {fmt(sp.total_pending ?? health.spool_pending ?? 0, 0)} / {fmt(sp.max_rows || 50000, 0)} ({fmt(sp.capacity_pct || 0, 1)}%)
+                      {sp.oldest_pending_age_sec != null ? ` · oldest: ${fmt(sp.oldest_pending_age_sec, 0)}s` : ''}
+                      {sp.dead_letter_count > 0 ? ` · dead-letter: ${sp.dead_letter_count}` : ''}
+                    </span>
+                    <StatusBadge label={sp.status || 'HEALTHY'} tone={toneOf(sp.status || 'HEALTHY')} />
+                  </div>
+                </div>
+                <div className="sf-kv-row">
+                  <span>{isAr ? 'آخر تفريغ ناجح لـ Spool / مهلة Watchdog' : 'Last Spool Flush / Watchdog Timeout'}</span>
+                  <b dir="ltr">
+                    {sp.last_flush_at ? `${String(sp.last_flush_at).slice(11, 19)}Z (+${sp.last_flush_delivered || 0})` : 'idle'} · {health.plc_watchdog_timeout_sec || 15}s
+                  </b>
+                </div>
+              </div>
+            </section>
+
+            {mSources.length > 0 && (
+              <section className="sf-card">
+                <div className="sf-card-head">
+                  <div>
+                    <h2>{isAr ? 'حالة مصادر بيانات الماكينات (الفرع الحالي)' : 'Machine Data Source Connectivity (Local Branch)'}</h2>
+                  </div>
+                </div>
+                <div className="sf-table-wrap">
+                  <table className="sf-table">
+                    <thead>
+                      <tr>
+                        <th>{isAr ? 'الماكينة' : 'Machine'}</th>
+                        <th>{isAr ? 'المصدر' : 'Source'}</th>
+                        <th>{isAr ? 'الحالة' : 'State'}</th>
+                        <th>{isAr ? 'آخر استقبال (UTC)' : 'Last RX (UTC)'}</th>
+                        <th>{isAr ? 'الاتصال' : 'Connectivity'}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {mSources.map((ms) => (
+                        <tr key={ms.machine_id}>
+                          <td><span className="sf-code-pill">{ms.machine_id}</span></td>
+                          <td><code>{ms.data_source}</code></td>
+                          <td>{ms.state_desc}</td>
+                          <td dir="ltr">{String(ms.last_rx_at).slice(11, 19)}Z ({fmt(ms.age_sec, 0)}s)</td>
+                          <td><StatusBadge label={ms.status} tone={toneOf(ms.status)} /></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
           </div>
-          <div className="sf-kv-list">
-            <div className="sf-kv-row"><span>Backend API Version</span><b>{health.version || '—'}</b></div>
-            <div className="sf-kv-row">
-              <span>PostgreSQL 16</span>
-              <StatusBadge label={`${health.database || 'unknown'} (${fmt(oee.samples, 0)} rows)`} tone={health.database === 'up' ? 'running' : 'fault'} />
-            </div>
-            <div className="sf-kv-row">
-              <span>Mosquitto MQTTS 8883</span>
-              <StatusBadge label={health.mqtt || 'unknown'} tone={health.mqtt === 'connected' ? 'running' : 'idle'} />
-            </div>
-            <div className="sf-kv-row"><span>SQLite Spool Pending</span><b>{fmt(health.spool_pending || 0, 0)} messages</b></div>
-            <div className="sf-kv-row"><span>PLC Watchdog Timeout</span><b>{health.plc_watchdog_timeout_sec || 15}s</b></div>
-          </div>
-        </section>
-      )}
+        );
+      })()}
 
       {tab === 'security' && (
         <div className="sf-stack" style={{ gap: 16 }}>
