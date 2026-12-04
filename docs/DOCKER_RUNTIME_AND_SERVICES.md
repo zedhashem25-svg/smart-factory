@@ -2,8 +2,9 @@
 
 **Repository:** `https://github.com/zedhashem25-svg/smart-factory`  
 **Branch:** `main`  
-**Baseline Commit:** `f7e33fd525869e4b0808e6a808bfd5d1deacce02`  
-**Verified Host:** Live Ubuntu VM `smart-factor-lab-01` (`/opt/smart-factor`)
+**Described Code / Runtime Baseline Commit:** `f7e33fd525869e4b0808e6a808bfd5d1deacce02` (Phase 3C.1.2.1 — deployed & verified on `smart-factor-lab-01`)  
+**Initial Documentation Commit:** `cae084b79810be18ba74eec4eceb568cd4fb775f` *(updated by this corrective documentation review)*  
+**Verified Host:** Live Ubuntu VM `smart-factor-lab-01` (`/opt/smart-factor`, running on **VirtualBox NAT** with **no physical OT/plant network attached**)
 
 > This document strictly separates **Docker Compose configuration** (`docker-compose.yml`) from **verified operational runtime state** observed via `docker ps`, `docker network ls`, and `docker volume ls` on `smart-factor-lab-01`.
 
@@ -95,12 +96,32 @@ All secrets live exclusively in the local `.env` file on the branch server (neve
    - Node-RED's HTTP Editor (`1880`) is bound strictly to `127.0.0.1:1880` (not exposed on LAN) and protected by fail-closed `adminAuth`; `httpNodeRoot` is disabled (`false`) by default.
 3. **Can Node-RED Reach Real PLCs & Energy Meters on the Factory LAN?**
    - **Installed Drivers:** Both `node-red-contrib-s7@^3.1.0` (Siemens S7 ISO-on-TCP, Port `102`) and `node-red-contrib-modbus@^5.43.0` (Modbus TCP, Port `502`, FC03) are **already installed** inside `/data/package.json` on `sf-nodered`.
-   - **Container Networking Capability:** Because `sf-nodered` is on a standard Docker bridge network (`sf-internal`) with outbound NAT/masquerade through the host VM's routing table, `sf-nodered` **can initiate outbound TCP connections to any IP reachable by the host VM** (e.g., `192.168.x.x:102` for S7 PLCs or `192.168.x.x:502` for Modbus TCP PLCs/meters) without requiring `network_mode: host`.
-   - **Current Lab Limitation:** On `smart-factor-lab-01`, the VM currently uses VirtualBox **NAT** (`nic1="nat"`) with no physical OT/factory LAN interface attached, and `tab-real-plc` in `flows.json` is **`disabled: true`**. For factory deployment, the branch server must have a routed NIC/VLAN to the OT subnet (with read-only firewall rules permitting outbound TCP 102/502 from the server to PLC/meter IPs), and `tab-real-plc` must be enabled and configured per `docs/17_FIELD_PLC_COMMISSIONING_GUIDE.md` while disabling `tab-minj`.
+   - **Important Template vs. Real Device Caveats:**
+     - The disabled `tab-real-plc` flows in `flows.json` (`DB100` for S7 and 12 holding registers for `M-MB-01` Modbus TCP) are **initial example templates only** — **NOT** universal register maps valid for arbitrary PLCs or meters.
+     - Both example conversion functions currently **omit `data_source: "plc"`** and **do not extract cumulative `energy_kwh`**.
+     - The Modbus template is a **machine-telemetry example**, distinct from a **standalone industrial energy meter integration** (which requires vendor-specific IEEE-754 float / cumulative `kWh` register mapping in a separate flow that is not yet implemented).
+   - **Container Networking Capability (Theoretical — Not Yet Field-Tested):** Because `sf-nodered` is on a standard Docker bridge network (`sf-internal`) with outbound NAT/masquerade through the host VM's routing table, `sf-nodered` can in principle initiate outbound TCP connections to IPs reachable by the host OS (e.g., TCP `102` / `502`) without `network_mode: host`. **This has NOT been verified against a real OT network yet.**
+   - **Current Lab Limitation (VirtualBox NAT — Zero OT Connectivity):** The test VM `smart-factor-lab-01` currently uses **VirtualBox NAT (`nic1="nat"`, `nic2..nic8="none"`)** and has **no live connection to any physical or routed OT/factory LAN**, and `tab-real-plc` is `disabled: true`. Field testing on a routed OT subnet/VLAN with actual PLCs and standalone energy meters is mandatory before factory deployment (see `docs/17_FIELD_PLC_COMMISSIONING_GUIDE.md`).
 
 ---
 
-## 5. Standard Operations Commands
+## 5. Observed Discrepancies Between `docker-compose.yml` and Live VM (`smart-factor-lab-01`)
+
+To maintain strict accuracy between declarative configuration and actual VM runtime state:
+
+| Item | `docker-compose.yml` Declaration | Live VM (`smart-factor-lab-01`) Reality | Impact / Action |
+| --- | --- | --- | --- |
+| **`sf-grafana` & `grafana-data`** | Defined under `profiles: ["engineering"]` | Container is **not running**; `grafana-data` volume not created | Expected (opt-in diagnostic profile). |
+| **`smart-factor_nodered-data` volume** | Not referenced (`nodered` uses host bind mount `./deploy/nodered:/data`) | Volume exists in `docker volume ls` (leftover from earlier setup) | Unused; live Node-RED data lives in `/opt/smart-factor/deploy/nodered`. |
+| **`smart-factor_default` network** | Only `sf-internal` is declared | Both `smart-factor_sf-internal` and leftover `smart-factor_default` exist | Active containers communicate over `smart-factor_sf-internal`. |
+| **`sf-mosquitto` port `1883/tcp`** | Only `8883:8883` is mapped; `mosquitto.conf` opens `listener 8883` only | `docker ps` displays `1883/tcp` (from base image `EXPOSE`) alongside `0.0.0.0:8883->8883/tcp` | Plaintext `1883` is **inactive** and unmapped; only MQTTS `8883` is active. |
+| **VirtualBox NAT port forwards** | Compose maps `3000`, `3443`, `8000`, `8883`, `127.0.0.1:1880` on VM | VirtualBox forwards host `127.0.0.1` ports `2222`, `3000`, `8000`, `1880`, `1883`, `8428` (`3443` and `8883` are not forwarded to Windows host) | Lab-only host forwarding detail; inside VM all Compose ports work as declared. |
+| **VM `.env` `NODERED_ADMIN_PASS_HASH`** | Expects bcrypt hash | Unescaped `$` in VM `.env` triggers a cosmetic Compose interpolation warning | Node-RED still enforces fail-closed `adminAuth` (`401`); escape `$` as `$$` in production `.env`. |
+| **Git `HEAD` inside `/opt/smart-factor`** | — | VM `.git` `HEAD` is at older commit `0fb23db8` with modified/untracked files because updates were deployed via SFTP + `docker compose build` | Active backend/test file SHA-256 hashes match `f7e33fd`; `docs/` reports were not synced to VM. |
+
+---
+
+## 6. Standard Operations Commands
 
 Run all commands from `/opt/smart-factor` on the branch server:
 

@@ -2,8 +2,9 @@
 
 **Repository:** `https://github.com/zedhashem25-svg/smart-factory`  
 **Branch:** `main`  
-**Baseline Commit:** `f7e33fd525869e4b0808e6a808bfd5d1deacce02` (Phase 3C.1.2.1)  
-**Verified Runtime Environment:** Live VM `smart-factor-lab-01` (Docker Compose, PostgreSQL 16 at Alembic `0014_phase3c11_delivery_int`, Mosquitto 2 MQTTS 8883, VictoriaMetrics, Node-RED, FastAPI Backend, React/Nginx Frontend — 53/53 backend tests passing).
+**Described Code / Runtime Baseline Commit:** `f7e33fd525869e4b0808e6a808bfd5d1deacce02` (Phase 3C.1.2.1 — last code/test commit deployed & verified on `smart-factor-lab-01`)  
+**Initial Documentation Commit:** `cae084b79810be18ba74eec4eceb568cd4fb775f` *(updated by this corrective documentation review)*  
+**Verified Runtime Environment:** Live VM `smart-factor-lab-01` (VirtualBox NAT lab VM — no physical OT/plant network attached; Docker Compose, PostgreSQL 16 at Alembic `0014_phase3c11_delivery_int`, Mosquitto 2 MQTTS 8883, VictoriaMetrics, Node-RED, FastAPI Backend, React/Nginx Frontend — 53/53 backend tests passing).
 
 > This document reflects the **actual code, configuration, schema, and runtime state** currently present in the repository and verified on `smart-factor-lab-01`. Where a component is simulated, rule-based, or template-only, it is explicitly labeled as such.
 
@@ -59,7 +60,7 @@ smart-factory/
 │   ├── mosquitto.conf                    # MQTTS 8883 only, allow_anonymous false, persistence true, ACL + passwd + TLS
 │   ├── mosquitto/acl.template            # Least-privilege branch ACL: sf-nodered (write-only), sf-backend (read-only)
 │   ├── nodered/settings.js               # Fail-closed adminAuth (bcrypt env hash), httpNodeRoot disabled by default
-│   ├── nodered/flows.json                # Tab 1: Active 5-machine simulator; Tab 2: Disabled read-only S7 & Modbus templates
+│   ├── nodered/flows.json                # Tab 1: Active 5-machine simulator; Tab 2: Disabled initial S7 & Modbus machine example templates (NOT universal register maps)
 │   ├── nodered/package.json              # node-red-contrib-s7@^3.1.0, node-red-contrib-modbus@^5.43.0
 │   ├── grafana/provisioning/             # Optional engineering-profile Grafana datasource provisioning
 │   └── SECURITY_README.md                # On-prem TLS/credential setup guidance
@@ -118,7 +119,7 @@ flowchart LR
 | **Mosquitto 2** | `sf-mosquitto` | Authenticated TLS MQTT broker (QoS 1, persistent sessions up to 7d, branch ACL) | None (leaf service) |
 | **PostgreSQL 16** | `sf-postgres` | System of record for telemetry, OEE master data, downtime, CMMS, auth/RBAC, audit logs, dedup/conflict archives | None (leaf service) |
 | **VictoriaMetrics** | `sf-victoriametrics` | High-speed time-series metrics store (30-day retention, InfluxDB line protocol write endpoint) | None (leaf service) |
-| **Node-RED** | `sf-nodered` | Edge gateway (lab simulator active; read-only Siemens S7 & Modbus TCP templates installed & disabled) | `mosquitto` (`service_healthy`) |
+| **Node-RED** | `sf-nodered` | Edge gateway (lab simulator active; initial read-only Siemens S7 & Modbus TCP machine example templates installed & disabled — not universal device maps, no standalone energy-meter flow yet) | `mosquitto` (`service_healthy`) |
 | **FastAPI Backend** | `sf-backend` | MQTT QoS 1 subscriber, HTTP/WS API, OEE engine, Auth/RBAC, SQLite WAL Spool flusher | `postgres`, `mosquitto`, `victoriametrics` (`service_healthy`) |
 | **Nginx + React Frontend** | `sf-frontend` | Serves compiled React SPA and reverse-proxies `/api/`, `/health`, and `/ws` to `backend:8000` | `backend` (`service_healthy`) |
 | **Grafana OSS** *(Optional)* | `sf-grafana` | Engineering diagnostics (`profiles: ["engineering"]`, **not started by default**) | `victoriametrics`, `postgres` (`service_healthy`) |

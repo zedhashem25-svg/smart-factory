@@ -2,9 +2,10 @@
 
 **Repository:** `https://github.com/zedhashem25-svg/smart-factory`  
 **Branch:** `main`  
-**Baseline Commit:** `f7e33fd525869e4b0808e6a808bfd5d1deacce02`
+**Described Code / Runtime Baseline Commit:** `f7e33fd525869e4b0808e6a808bfd5d1deacce02` (Phase 3C.1.2.1 — deployed & verified on `smart-factor-lab-01`)  
+**Initial Documentation Commit:** `cae084b79810be18ba74eec4eceb568cd4fb775f` *(updated by this corrective documentation review)*
 
-> This document traces the **actual implemented data path** end-to-end — explicitly distinguishing between the **active lab simulator path**, the **disabled field PLC templates**, and the **verified production Backend/MQTT/Storage/Frontend pipeline**.
+> This document traces the **actual implemented data path** end-to-end — explicitly distinguishing between the **active lab simulator path**, the **disabled initial PLC example templates**, the **unimplemented standalone energy-meter integration**, and the **verified production Backend/MQTT/Storage/Frontend pipeline**. Note that the test VM `smart-factor-lab-01` runs on **VirtualBox NAT** with **no physical or routed OT network connectivity**.
 
 ---
 
@@ -63,8 +64,9 @@ sequenceDiagram
 | Path | File / Location | Protocol | Live Status |
 | --- | --- | --- | --- |
 | **Lab Simulator (`tab-minj`)** | `deploy/nodered/flows.json` (nodes `inject-1s` → `build-telemetry` → `mqtt-out`) | Internal Node-RED JS generator → MQTTS 8883 QoS 1 | **ACTIVE** on `smart-factor-lab-01` (1 msg/sec cycling `M-001`..`M-005`, `data_source: "simulator"`) |
-| **Siemens S7 Template (`tab-real-plc`)** | `deploy/nodered/flows.json` (nodes `s7-plc-endpoint`, `s7-in-db100`, `s7-to-canonical`) | ISO-on-TCP Port 102 (`node-red-contrib-s7@^3.1.0`), Read-Only DB100 | **DISABLED (`disabled: true`)** — template targeting `192.168.0.10`, not connected to real PLC |
-| **Modbus TCP Template (`tab-real-plc`)** | `deploy/nodered/flows.json` (nodes `modbus-client-ro`, `modbus-read-fc03`, `modbus-to-canonical`) | Modbus TCP Port 502 (`node-red-contrib-modbus@^5.43.0`), Read-Only FC03 (12 holding registers) | **DISABLED (`disabled: true`)** — template targeting `192.168.0.20`, not connected to real PLC/meter |
+| **Siemens S7 Example Template (`tab-real-plc`)** | `deploy/nodered/flows.json` (nodes `s7-plc-endpoint`, `s7-in-db100`, `s7-to-canonical`) | ISO-on-TCP Port 102 (`node-red-contrib-s7@^3.1.0`), Read-Only example `DB100` offsets | **DISABLED (`disabled: true`)** — initial example targeting `192.168.0.10`, **NOT** a universal S7 data map; omits `data_source: "plc"` and `energy_kwh`; **requires field commissioning & vendor DB mapping** |
+| **Modbus TCP Machine Example Template (`tab-real-plc`)** | `deploy/nodered/flows.json` (nodes `modbus-client-ro`, `modbus-read-fc03`, `modbus-to-canonical`) | Modbus TCP Port 502 (`node-red-contrib-modbus@^5.43.0`), Read-Only FC03 example (12 contiguous holding registers) | **DISABLED (`disabled: true`)** — initial machine-telemetry example targeting `192.168.0.20` (`M-MB-01`), **NOT** a universal PLC or energy-meter map; omits `data_source: "plc"` and `energy_kwh`; **requires field commissioning** |
+| **Standalone Industrial Energy Meter Integration** | *(Not yet implemented in `flows.json`)* | Modbus TCP / Modbus RTU-over-TCP (vendor-specific IEEE-754 float / cumulative `kWh` register maps) | **NOT IMPLEMENTED** — distinct from the 12-register machine Modbus example above; real `energy_kwh` extraction from a standalone meter (e.g., Schneider/ABB/Janitza) has not been built or field-tested |
 | **Backend Protocol Decoders** | `backend/app/protocols.py` + `POST /api/v1/protocols/{modbus,s7}/decode` | HTTP JSON frame decode (pure Python, rejects write function codes via `ReadOnlyProtocolViolationError`) | **Implemented & Unit-Tested** (not in the live MQTT hot path) |
 | **HTTP Telemetry Ingest** | `backend/app/main.py` (`POST /api/v1/telemetry`) | HTTPS/HTTP JSON with `X-API-Key` (`TELEMETRY_INGEST_KEY`) or authenticated session | **Implemented & Verified** (returns `202` on durable write, `503` + `X-Backpressure` if both PG down & Spool full) |
 
@@ -89,7 +91,9 @@ sequenceDiagram
   "data_source": "simulator"
 }
 ```
-*(Note: Optional cumulative meter field `energy_kwh` is supported by `Telemetry`, `telemetry` table, and `oee_engine.py`, though the lab simulator omits it and relies on trapezoidal `power_kw` integration.)*
+*(Important caveats on `data_source` and `energy_kwh`:*
+- *In `deploy/nodered/flows.json`, the active lab simulator sets `"data_source": "simulator"`, whereas the disabled `s7-to-canonical` and `modbus-to-canonical` example functions do **not** currently emit `"data_source": "plc"` (leaving `Telemetry.data_source` to fall back to its model default rather than explicitly tagging hardware reads).*
+- *Optional cumulative meter field `energy_kwh` is supported by Backend `Telemetry`, PostgreSQL `telemetry`, and `oee_engine.py`, but **neither** the lab simulator **nor** the disabled S7/Modbus example templates extract `energy_kwh` from a physical energy meter yet. Live lab energy calculations therefore rely on trapezoidal `power_kw` integration until a dedicated real energy-meter flow is implemented and field-tested.)*
 
 **Gateway LWT Payload (configured on `broker-mosquitto` in `flows.json` & verified on `factory/f1/gateway/status`):**
 ```json
