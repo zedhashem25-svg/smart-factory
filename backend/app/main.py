@@ -416,9 +416,19 @@ def db_write_raw(item: Telemetry) -> bool:
         return False
 
 
-def db_insert(item: Telemetry) -> None:
-    if not db_write_raw(item):
-        spool.enqueue("postgres", item)
+def db_insert(item: Telemetry) -> dict[str, Any]:
+    """Durably persist to PostgreSQL or Edge Spool. Returns explicit durability outcome."""
+    if db_write_raw(item):
+        return {"durable": True, "via": "postgres", "deduplicated": False, "conflict": False, "reason": None}
+    sp_res = spool.enqueue("postgres", item)
+    return {
+        "durable": bool(sp_res.get("durable")),
+        "via": "spool" if sp_res.get("durable") else "none",
+        "deduplicated": bool(sp_res.get("deduplicated")),
+        "conflict": bool(sp_res.get("conflict")),
+        "diff_fields": sp_res.get("diff_fields", []),
+        "reason": sp_res.get("reason"),
+    }
 
 
 def vm_write_raw(item: Telemetry) -> bool:
@@ -445,36 +455,68 @@ def vm_write_raw(item: Telemetry) -> bool:
         return False
 
 
-def vm_insert(item: Telemetry) -> None:
-    if not vm_write_raw(item):
-        spool.enqueue("victoriametrics", item)
+def vm_insert(item: Telemetry) -> dict[str, Any]:
+    if vm_write_raw(item):
+        return {"durable": True, "via": "victoriametrics", "reason": None}
+    sp_res = spool.enqueue("victoriametrics", item)
+    return {
+        "durable": bool(sp_res.get("durable")),
+        "via": "spool" if sp_res.get("durable") else "none",
+        "reason": sp_res.get("reason"),
+    }
 
 
 def flush_spool_once() -> int:
-    batch = spool.fetch_batch(limit=100)
-    if not batch:
-        return 0
-    delivered: list[int] = []
+    delivered_total = 0
     flush_error: str | None = None
-    for row_id, target, payload in batch:
+
+    batch = spool.fetch_batch(limit=100)
+    if batch:
+        delivered: list[int] = []
+        for row_id, target, payload in batch:
+            try:
+                item = Telemetry.model_validate(json.loads(payload))
+            except Exception as exc:
+                spool.move_to_dead_letter(row_id, target, payload, f"Invalid JSON/Telemetry: {type(exc).__name__}")
+                continue
+            ok = db_write_raw(item) if target == "postgres" else vm_write_raw(item)
+            if ok:
+                delivered.append(row_id)
+            else:
+                spool.mark_retry_failed(row_id)
+                flush_error = f"{target}_write_failed"
+                log_event("WARNING", "spool.flush_retry_failed", target=target, row_id=row_id, machine_id=item.machine_id)
+                break
+        spool.delete_ids(delivered)
+        delivered_total += len(delivered)
+
+    # Flush spooled payload conflicts into PostgreSQL telemetry_dedup_archive (preserving conflict evidence!)
+    conflicts = spool.fetch_conflicts(limit=100)
+    if conflicts and is_db_configured():
+        flushed_cids: list[int] = []
         try:
-            item = Telemetry.model_validate(json.loads(payload))
+            with db_connection(timeout=2, as_dict=False) as conn:
+                for cid, target, f_id, m_id, ev_ts, payload in conflicts:
+                    if target == "postgres":
+                        conn.execute(
+                            """
+                            INSERT INTO telemetry_dedup_archive (
+                                original_id, factory_id, machine_id, ts, conflict_type, migration_ref, payload_json
+                            ) VALUES (NULL, %s, %s, %s, 'PAYLOAD_CONFLICT', 'spool_conflict_flush', %s::jsonb)
+                            """,
+                            (f_id, m_id, ev_ts, payload),
+                        )
+                    flushed_cids.append(cid)
+            spool.delete_conflict_ids(flushed_cids)
+            delivered_total += len(flushed_cids)
         except Exception as exc:
-            spool.move_to_dead_letter(row_id, target, payload, f"Invalid JSON/Telemetry: {type(exc).__name__}")
-            continue
-        ok = db_write_raw(item) if target == "postgres" else vm_write_raw(item)
-        if ok:
-            delivered.append(row_id)
-        else:
-            spool.mark_retry_failed(row_id)
-            flush_error = f"{target}_write_failed"
-            log_event("WARNING", "spool.flush_retry_failed", target=target, row_id=row_id, machine_id=item.machine_id)
-            break
-    spool.delete_ids(delivered)
-    spool.record_flush_result(len(delivered), error=flush_error)
-    if delivered:
-        log_event("INFO", "spool.flushed", delivered=len(delivered), remaining=spool.count()["total"])
-    return len(delivered)
+            flush_error = flush_error or f"conflict_flush_failed:{type(exc).__name__}"
+
+    if batch or conflicts:
+        spool.record_flush_result(delivered_total, error=flush_error)
+        if delivered_total:
+            log_event("INFO", "spool.flushed", delivered=delivered_total, remaining=spool.count()["total"])
+    return delivered_total
 
 
 async def spool_flush_loop() -> None:
@@ -528,59 +570,123 @@ def load_state_from_db() -> None:
         pass
 
 
-def mqtt_on_connect(client, _userdata, _flags, rc, _properties=None) -> None:
+def _ack_mqtt_message(client: Any, message: Any) -> None:
+    """Explicitly send PUBACK for QoS > 0 messages ONLY after durable persistence is confirmed."""
+    if client is None or message is None:
+        return
+    qos = int(getattr(message, "qos", 0) or 0)
+    mid = getattr(message, "mid", None)
+    if qos > 0 and mid is not None and hasattr(client, "ack"):
+        try:
+            client.ack(mid, qos)
+        except Exception as exc:
+            log_event("WARNING", "mqtt.manual_ack_failed", mid=mid, qos=qos, error=type(exc).__name__)
+
+
+def mqtt_on_connect(client, _userdata, _flags, reason_code, _properties=None) -> None:
     global mqtt_state
-    if rc == 0:
+    rc_ok = (reason_code == 0) if isinstance(reason_code, int) else (not getattr(reason_code, "is_failure", False))
+    if rc_ok:
         mqtt_state = "connected"
-        # Strict branch-scoped subscriptions (never wildcard across other branches!)
         client.subscribe(f"factory/{LOCAL_BRANCH_ID}/line/+/machine/+/telemetry", qos=1)
         client.subscribe(f"factory/{LOCAL_BRANCH_ID}/gateway/status", qos=1)
         runtime_health.record_ok("mqtt", broker=MQTT_BROKER, port=MQTT_PORT, tls=MQTT_TLS, branch_id=LOCAL_BRANCH_ID)
     else:
-        mqtt_state = f"error:{rc}"
-        runtime_health.record_state("mqtt", "UNAVAILABLE", error=f"MQTT connect failed rc={rc}")
+        mqtt_state = f"error:{reason_code}"
+        runtime_health.record_state("mqtt", "UNAVAILABLE", error=f"MQTT connect failed rc={reason_code}")
 
 
-def mqtt_on_disconnect(_client, _userdata, rc, _properties=None) -> None:
+def mqtt_on_disconnect(_client, _userdata, _flags, reason_code, _properties=None) -> None:
     global mqtt_state
-    if rc != 0:
+    rc_val = int(reason_code.value) if hasattr(reason_code, "value") else int(reason_code or 0)
+    if rc_val != 0:
         mqtt_state = "recovering"
-        runtime_health.record_mqtt_disconnect(int(rc))
+        runtime_health.record_mqtt_disconnect(rc_val)
     else:
         mqtt_state = "stopped"
 
 
-def mqtt_on_message(_client, _userdata, message) -> None:
-    if event_loop is None:
-        return
+def mqtt_on_message(client, _userdata, message) -> bool:
+    """Handle incoming MQTT QoS 1 message with strict durable-before-PUBACK guarantee.
+
+    Returns True if PUBACK was sent (or message cleanly discarded as invalid/cross-branch),
+    False if PUBACK was intentionally withheld due to persistence backpressure.
+    """
     try:
         raw = json.loads(message.payload.decode())
-        # Enforce branch isolation at MQTT ingestion boundary
-        msg_branch = str(raw.get("factory_id") or LOCAL_BRANCH_ID)
-        if msg_branch != LOCAL_BRANCH_ID:
-            log_event(
-                "WARNING",
-                "mqtt.cross_branch_rejected",
-                expected_branch=LOCAL_BRANCH_ID,
-                received_branch=msg_branch,
-                topic=getattr(message, "topic", ""),
-            )
-            return
-        if raw.get("event") == "GATEWAY_LWT" or raw.get("machine_id") in {"GATEWAY", "ALL", "*"}:
-            log_event("WARNING", "gateway.lwt_received", branch_id=msg_branch, topic=getattr(message, "topic", ""))
-            affected = handle_gateway_lwt(raw)
+    except Exception as exc:
+        log_event("WARNING", "mqtt.message_parse_error", error=type(exc).__name__)
+        _ack_mqtt_message(client, message)
+        return True
+
+    # Enforce branch isolation at MQTT ingestion boundary
+    msg_branch = str(raw.get("factory_id") or LOCAL_BRANCH_ID)
+    if msg_branch != LOCAL_BRANCH_ID:
+        log_event(
+            "WARNING",
+            "mqtt.cross_branch_rejected",
+            expected_branch=LOCAL_BRANCH_ID,
+            received_branch=msg_branch,
+            topic=getattr(message, "topic", ""),
+        )
+        _ack_mqtt_message(client, message)
+        return True
+
+    if raw.get("event") == "GATEWAY_LWT" or raw.get("machine_id") in {"GATEWAY", "ALL", "*"}:
+        log_event("WARNING", "gateway.lwt_received", branch_id=msg_branch, topic=getattr(message, "topic", ""))
+        affected = handle_gateway_lwt(raw)
+        if event_loop is not None:
             for m_id in affected:
                 asyncio.run_coroutine_threadsafe(
                     hub.broadcast({"type": "telemetry", "data": latest[m_id].model_dump(mode="json")}),
                     event_loop,
                 )
-            return
+        _ack_mqtt_message(client, message)
+        return True
+
+    try:
         item = Telemetry.model_validate(raw)
-        runtime_health.record_mqtt_rx(item.machine_id, item.factory_id)
-        asyncio.run_coroutine_threadsafe(_ingest_internal(item, source="mqtt"), event_loop)
     except Exception as exc:
-        log_event("WARNING", "mqtt.message_parse_error", error=type(exc).__name__)
-        return
+        log_event("WARNING", "mqtt.telemetry_validation_error", error=type(exc).__name__)
+        _ack_mqtt_message(client, message)
+        return True
+
+    # STRICT DURABLE-BEFORE-PUBACK: wait for durable write (PostgreSQL or Edge Spool) BEFORE acking!
+    try:
+        if event_loop is not None and event_loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(_ingest_internal(item, source="mqtt"), event_loop)
+            res = fut.result(timeout=10.0)
+        else:
+            pg_res = db_insert(item)
+            vm_insert(item)
+            res = {"durable": pg_res["durable"], "reason": pg_res.get("reason")}
+            if pg_res["durable"]:
+                _apply_in_memory_telemetry(item)
+    except Exception as exc:
+        log_event("ERROR", "mqtt.ingest_execution_failed", machine_id=item.machine_id, error=type(exc).__name__)
+        runtime_health.record_state("mqtt", "DEGRADED", error=f"PUBACK withheld: {type(exc).__name__}")
+        return False
+
+    if not res.get("durable"):
+        # DO NOT SEND PUBACK! Broker retains QoS 1 message in persistent session for redelivery!
+        log_event(
+            "ERROR",
+            "mqtt.puback_withheld_not_durable",
+            branch_id=item.factory_id,
+            machine_id=item.machine_id,
+            mid=getattr(message, "mid", None),
+            reason=res.get("reason"),
+        )
+        runtime_health.record_state(
+            "mqtt",
+            "DEGRADED",
+            error=f"PUBACK withheld (backpressure): {res.get('reason')}",
+        )
+        return False
+
+    runtime_health.record_mqtt_rx(item.machine_id, item.factory_id)
+    _ack_mqtt_message(client, message)
+    return True
 
 
 def start_mqtt() -> None:
@@ -590,7 +696,12 @@ def start_mqtt() -> None:
         runtime_health.record_state("mqtt", "UNAVAILABLE", error="paho-mqtt not installed")
         return
     try:
-        mqtt_client = mqtt.Client(client_id=f"sf-backend-{LOCAL_BRANCH_ID}", clean_session=False)
+        mqtt_client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"sf-backend-{LOCAL_BRANCH_ID}",
+            clean_session=False,
+        )
+        mqtt_client.manual_ack_set(True)
         mqtt_client.on_connect = mqtt_on_connect
         mqtt_client.on_disconnect = mqtt_on_disconnect
         mqtt_client.on_message = mqtt_on_message
@@ -1099,14 +1210,58 @@ def update_user_endpoint(
     return {"updated": True, "user": updated}
 
 
-async def _ingest_internal(item: Telemetry, source: str = "mqtt") -> dict[str, Any]:
-    latest[item.machine_id] = item
+def _apply_in_memory_telemetry(item: Telemetry) -> None:
+    """Update live in-memory machine state ONLY after durable persistence succeeds."""
+    prev = latest.get(item.machine_id)
+    if prev is None or item.ts >= prev.ts:
+        latest[item.machine_id] = item
     counts[item.machine_id] += 1
     commercial.record_sample(item)
-    await asyncio.to_thread(db_insert, item)
-    await asyncio.to_thread(vm_insert, item)
+
+
+async def _ingest_internal(item: Telemetry, source: str = "mqtt") -> dict[str, Any]:
+    # STEP 1: Durably persist FIRST (PostgreSQL or Edge Spool) before touching live state or UI!
+    pg_res = await asyncio.to_thread(db_insert, item)
+    vm_res = await asyncio.to_thread(vm_insert, item)
+
+    if not pg_res["durable"]:
+        runtime_health.record_state("edge_spool", "UNAVAILABLE", error=pg_res.get("reason") or "PERSISTENCE_FAILED")
+        log_event(
+            "ERROR",
+            "telemetry.delivery_failed",
+            source=source,
+            branch_id=item.factory_id,
+            machine_id=item.machine_id,
+            reason=pg_res.get("reason"),
+            vm_durable=vm_res["durable"],
+        )
+        return {
+            "accepted": False,
+            "durable": False,
+            "via": "none",
+            "vm_durable": vm_res["durable"],
+            "vm_via": vm_res["via"],
+            "reason": pg_res.get("reason") or "PERSISTENCE_FAILED",
+            "source": source,
+            "machine_id": item.machine_id,
+            "received_at": datetime.now(timezone.utc),
+        }
+
+    # STEP 2: Only now update live machine state, counters, commercial store, and broadcast to WebSocket UI!
+    _apply_in_memory_telemetry(item)
     await hub.broadcast({"type": "telemetry", "data": item.model_dump(mode="json")})
-    return {"accepted": True, "source": source, "machine_id": item.machine_id, "received_at": datetime.now(timezone.utc)}
+    return {
+        "accepted": True,
+        "durable": True,
+        "via": pg_res["via"],
+        "vm_durable": vm_res["durable"],
+        "vm_via": vm_res["via"],
+        "deduplicated": pg_res.get("deduplicated", False),
+        "conflict": pg_res.get("conflict", False),
+        "source": source,
+        "machine_id": item.machine_id,
+        "received_at": datetime.now(timezone.utc),
+    }
 
 
 @app.post("/api/v1/telemetry", status_code=202)
@@ -1115,7 +1270,14 @@ async def ingest(
     source: str = "http",
     principal: Principal = Depends(require_telemetry_ingest(auth_store, audit)),
 ) -> dict[str, Any]:
-    return await _ingest_internal(item, source=source)
+    res = await _ingest_internal(item, source=source)
+    if not res["durable"]:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Telemetry could not be durably persisted ({res.get('reason')}). No data was accepted.",
+            headers={"X-Backpressure": str(res.get("reason") or "spool-unavailable")},
+        )
+    return res
 
 
 class ModbusReadFrame(BaseModel):

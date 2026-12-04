@@ -201,10 +201,10 @@ def test_real_mosquitto_rejects_anonymous_and_bad_credentials() -> None:
         done = threading.Event()
 
         def _on_conn(_c, _u, _f, rc, _p=None):
-            rc_box.append(int(rc))
+            rc_box.append(0 if (rc == 0 or not getattr(rc, "is_failure", False)) else 1)
             done.set()
 
-        c = mqtt.Client(client_id=f"test-unauth-{secrets.token_hex(3)}")
+        c = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2, client_id=f"test-unauth-{secrets.token_hex(3)}")
         c.on_connect = _on_conn
         if username is not None:
             c.username_pw_set(username, password)

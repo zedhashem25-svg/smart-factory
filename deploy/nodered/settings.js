@@ -32,7 +32,9 @@ const settings = {
   },
 
   httpAdminRoot: "/",
-  httpNodeRoot: "/api",
+  // Disable HTTP Node endpoints by default (MQTT TLS is the sole telemetry channel).
+  // Only enable httpNodeRoot if explicitly configured AND protected with httpNodeAuth credentials.
+  httpNodeRoot: (process.env.NODERED_HTTP_USER && process.env.NODERED_HTTP_PASS_HASH) ? "/api" : false,
   uiHost: "0.0.0.0",
   uiPort: process.env.PORT || 1880,
 
