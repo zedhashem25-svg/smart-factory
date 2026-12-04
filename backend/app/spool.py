@@ -19,6 +19,7 @@ Design Guarantees:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -28,6 +29,18 @@ from pathlib import Path
 from typing import Any
 
 from app.runtime_obs import log_event
+
+
+def compute_conflict_key(target: str, factory_id: str, machine_id: str, event_ts: str, canonical_payload: str) -> str:
+    """Deterministic SHA-256 key uniquely identifying a spooled payload conflict for idempotent archival."""
+    raw = f"{target}|{factory_id}|{machine_id}|{event_ts}|{canonical_payload}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_gateway_event_key(branch_id: str, gateway_id: str, event_type: str, event_ts: str, canonical_payload: str) -> str:
+    """Deterministic SHA-256 key uniquely identifying a Gateway LWT/status event."""
+    raw = f"{branch_id}|{gateway_id}|{event_type}|{event_ts}|{canonical_payload}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 COMPARED_TELEMETRY_FIELDS = (
     "line_id",
@@ -132,11 +145,33 @@ class SpoolBuffer:
                     CREATE TABLE IF NOT EXISTS retry_spool_conflicts (
                         conflict_id INTEGER PRIMARY KEY AUTOINCREMENT,
                         target TEXT NOT NULL,
+                        conflict_key TEXT NULL,
                         factory_id TEXT NOT NULL,
                         machine_id TEXT NOT NULL,
                         event_ts TEXT NOT NULL,
                         dedup_key TEXT NOT NULL,
                         diff_fields TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                """)
+                c_cols = {row[1] for row in conn.execute("PRAGMA table_info(retry_spool_conflicts)").fetchall()}
+                if "conflict_key" not in c_cols:
+                    conn.execute("ALTER TABLE retry_spool_conflicts ADD COLUMN conflict_key TEXT NULL")
+                conn.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_retry_spool_conflicts_key
+                    ON retry_spool_conflicts (conflict_key)
+                    WHERE conflict_key IS NOT NULL
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS retry_spool_gateway_events (
+                        gw_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        branch_id TEXT NOT NULL,
+                        gateway_id TEXT NOT NULL,
+                        event_type TEXT NOT NULL,
+                        event_ts TEXT NOT NULL,
+                        event_key TEXT NOT NULL UNIQUE,
+                        source TEXT NOT NULL DEFAULT 'mqtt',
                         payload TEXT NOT NULL,
                         created_at TEXT NOT NULL
                     )
@@ -191,10 +226,23 @@ class SpoolBuffer:
                             "conflict": False,
                             "reason": None,
                         }
+                    conflict_key = compute_conflict_key(target, factory_id, machine_id, event_ts, payload)
+                    existing_conf = conn.execute(
+                        "SELECT 1 FROM retry_spool_conflicts WHERE conflict_key = ?",
+                        (conflict_key,),
+                    ).fetchone()
+                    if existing_conf is not None:
+                        return {
+                            "accepted": True,
+                            "durable": True,
+                            "deduplicated": True,
+                            "conflict": True,
+                            "conflict_key": conflict_key,
+                            "diff_fields": diff_fields,
+                            "reason": None,
+                        }
                     # Different payload with identical (factory_id, machine_id, ts): preserve in retry_spool_conflicts!
-                    total_stored = int(conn.execute("SELECT COUNT(*) FROM retry_spool").fetchone()[0]) + int(
-                        conn.execute("SELECT COUNT(*) FROM retry_spool_conflicts").fetchone()[0]
-                    )
+                    total_stored = self._total_rows_locked(conn)
                     if total_stored >= self.max_rows:
                         self._capacity_rejects += 1
                         log_event(
@@ -217,17 +265,18 @@ class SpoolBuffer:
                         }
                     conn.execute(
                         """
-                        INSERT INTO retry_spool_conflicts (
-                            target, factory_id, machine_id, event_ts, dedup_key, diff_fields, payload, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT OR IGNORE INTO retry_spool_conflicts (
+                            target, conflict_key, factory_id, machine_id, event_ts, dedup_key, diff_fields, payload, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (target, factory_id, machine_id, event_ts, dedup_key, json.dumps(diff_fields), payload, now),
+                        (target, conflict_key, factory_id, machine_id, event_ts, dedup_key, json.dumps(diff_fields), payload, now),
                     )
                     conn.commit()
                     log_event(
                         "WARNING",
                         "spool.payload_conflict_preserved",
                         target=target,
+                        conflict_key=conflict_key,
                         branch_id=factory_id,
                         machine_id=machine_id,
                         event_ts=event_ts,
@@ -238,13 +287,12 @@ class SpoolBuffer:
                         "durable": True,
                         "deduplicated": False,
                         "conflict": True,
+                        "conflict_key": conflict_key,
                         "diff_fields": diff_fields,
                         "reason": None,
                     }
 
-                current_total = int(conn.execute("SELECT COUNT(*) FROM retry_spool").fetchone()[0]) + int(
-                    conn.execute("SELECT COUNT(*) FROM retry_spool_conflicts").fetchone()[0]
-                )
+                current_total = self._total_rows_locked(conn)
                 if current_total >= self.max_rows:
                     self._capacity_rejects += 1
                     log_event(
@@ -279,19 +327,110 @@ class SpoolBuffer:
             log_event("ERROR", "spool.enqueue_failed", target=target, error=type(exc).__name__)
             return {"accepted": False, "durable": False, "deduplicated": False, "conflict": False, "reason": type(exc).__name__}
 
+    def _total_rows_locked(self, conn: sqlite3.Connection) -> int:
+        r1 = int(conn.execute("SELECT COUNT(*) FROM retry_spool").fetchone()[0])
+        r2 = int(conn.execute("SELECT COUNT(*) FROM retry_spool_conflicts").fetchone()[0])
+        r3 = int(conn.execute("SELECT COUNT(*) FROM retry_spool_gateway_events").fetchone()[0])
+        return r1 + r2 + r3
+
+    def enqueue_gateway_event(
+        self,
+        *,
+        branch_id: str,
+        gateway_id: str,
+        event_type: str,
+        event_ts: str,
+        event_key: str,
+        source: str,
+        payload_dict: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Durably spool a Gateway LWT/status event with deduplication and capacity guard."""
+        if not self._ready:
+            self.init()
+        if not self._ready:
+            return {"accepted": False, "durable": False, "reason": "SPOOL_NOT_READY"}
+
+        canonical = json.dumps(payload_dict, sort_keys=True)
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._lock, self._connect() as conn:
+                if conn.execute("SELECT 1 FROM retry_spool_gateway_events WHERE event_key = ?", (event_key,)).fetchone():
+                    return {"accepted": True, "durable": True, "deduplicated": True, "reason": None}
+                total_stored = self._total_rows_locked(conn)
+                if total_stored >= self.max_rows:
+                    self._capacity_rejects += 1
+                    log_event(
+                        "WARNING",
+                        "spool.capacity_exceeded",
+                        target="gateway_events",
+                        pending=total_stored,
+                        max_rows=self.max_rows,
+                        branch_id=branch_id,
+                        gateway_id=gateway_id,
+                    )
+                    return {"accepted": False, "durable": False, "reason": "SPOOL_CAPACITY_EXCEEDED"}
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO retry_spool_gateway_events (
+                        branch_id, gateway_id, event_type, event_ts, event_key, source, payload, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (branch_id, gateway_id, event_type, event_ts, event_key, source, canonical, now),
+                )
+                conn.commit()
+            return {"accepted": True, "durable": True, "deduplicated": False, "reason": None}
+        except Exception as exc:
+            log_event("ERROR", "spool.gateway_enqueue_failed", error=type(exc).__name__)
+            return {"accepted": False, "durable": False, "reason": type(exc).__name__}
+
+    def fetch_gateway_events(self, limit: int = 100) -> list[tuple[int, str, str, str, str, str, str, str]]:
+        if not self._ready:
+            return []
+        try:
+            with self._lock, self._connect() as conn:
+                return conn.execute(
+                    """
+                    SELECT gw_id, branch_id, gateway_id, event_type, event_ts, event_key, source, payload
+                    FROM retry_spool_gateway_events
+                    ORDER BY event_ts ASC, gw_id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        except Exception:
+            return []
+
+    def delete_gateway_event_ids(self, ids: list[int]) -> None:
+        if not ids or not self._ready:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        try:
+            with self._lock, self._connect() as conn:
+                conn.execute(f"DELETE FROM retry_spool_gateway_events WHERE gw_id IN ({placeholders})", ids)
+                conn.commit()
+        except Exception:
+            return
+
     def count(self) -> dict[str, int]:
         if not self._ready:
-            return {"postgres": 0, "victoriametrics": 0, "conflicts": 0, "total": 0}
+            return {"postgres": 0, "victoriametrics": 0, "conflicts": 0, "gateway_events": 0, "total": 0}
         try:
             with self._lock, self._connect() as conn:
                 rows = conn.execute("SELECT target, COUNT(*) FROM retry_spool GROUP BY target").fetchall()
                 conf_cnt = int(conn.execute("SELECT COUNT(*) FROM retry_spool_conflicts").fetchone()[0])
+                gw_cnt = int(conn.execute("SELECT COUNT(*) FROM retry_spool_gateway_events").fetchone()[0])
             by_target = {str(target): int(cnt) for target, cnt in rows}
             pg = by_target.get("postgres", 0)
             vm = by_target.get("victoriametrics", 0)
-            return {"postgres": pg, "victoriametrics": vm, "conflicts": conf_cnt, "total": pg + vm + conf_cnt}
+            return {
+                "postgres": pg,
+                "victoriametrics": vm,
+                "conflicts": conf_cnt,
+                "gateway_events": gw_cnt,
+                "total": pg + vm + conf_cnt + gw_cnt,
+            }
         except Exception:
-            return {"postgres": 0, "victoriametrics": 0, "conflicts": 0, "total": 0}
+            return {"postgres": 0, "victoriametrics": 0, "conflicts": 0, "gateway_events": 0, "total": 0}
 
     def fetch_batch(self, limit: int = 100) -> list[tuple[int, str, str]]:
         if not self._ready:
@@ -310,20 +449,25 @@ class SpoolBuffer:
         except Exception:
             return []
 
-    def fetch_conflicts(self, limit: int = 100) -> list[tuple[int, str, str, str, str, str]]:
+    def fetch_conflicts(self, limit: int = 100) -> list[tuple[int, str, str, str, str, str, str]]:
         if not self._ready:
             return []
         try:
             with self._lock, self._connect() as conn:
-                return conn.execute(
+                rows = conn.execute(
                     """
-                    SELECT conflict_id, target, factory_id, machine_id, event_ts, payload
+                    SELECT conflict_id, target, conflict_key, factory_id, machine_id, event_ts, payload
                     FROM retry_spool_conflicts
                     ORDER BY event_ts ASC, conflict_id ASC
                     LIMIT ?
                     """,
                     (limit,),
                 ).fetchall()
+            out: list[tuple[int, str, str, str, str, str, str]] = []
+            for cid, target, ckey, f_id, m_id, ev_ts, payload in rows:
+                resolved_key = str(ckey) if ckey else compute_conflict_key(str(target), str(f_id), str(m_id), str(ev_ts), str(payload))
+                out.append((int(cid), str(target), resolved_key, str(f_id), str(m_id), str(ev_ts), str(payload)))
+            return out
         except Exception:
             return []
 

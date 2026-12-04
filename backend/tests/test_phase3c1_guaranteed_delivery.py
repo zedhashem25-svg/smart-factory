@@ -201,7 +201,7 @@ def test_04_spool_full_payload_dedup_conflict_archival_and_pg_recovery() -> None
             assert t_cnt == 1
             assert len(arch_rows) == 1
             assert arch_rows[0]["conflict_type"] == "PAYLOAD_CONFLICT"
-            assert arch_rows[0]["migration_ref"] == "spool_conflict_flush"
+            assert arch_rows[0]["migration_ref"] == "spool_conflict_flush_postgres"
             assert float(arch_rows[0]["p"]) == 29.5
         finally:
             os.environ["DATABASE_URL"] = orig_db_url

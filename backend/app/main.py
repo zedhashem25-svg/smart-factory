@@ -36,7 +36,7 @@ from app.db import (
     is_db_configured,
 )
 from app.runtime_obs import CorrelationIdMiddleware, RuntimeHealthTracker, log_event
-from app.spool import SpoolBuffer
+from app.spool import SpoolBuffer, compute_gateway_event_key
 from app.enterprise import EnterpriseEngine
 from app.oee_engine import (
     aggregate_plant_oee,
@@ -466,6 +466,54 @@ def vm_insert(item: Telemetry) -> dict[str, Any]:
     }
 
 
+def persist_gateway_event(raw: dict[str, Any], *, source: str = "mqtt", mid: int | None = None) -> dict[str, Any]:
+    """Durably persist a Gateway LWT/connectivity event to PostgreSQL or SQLite Spool before ACK."""
+    branch_id = str(raw.get("factory_id") or LOCAL_BRANCH_ID)
+    gateway_id = str(raw.get("gateway_id") or raw.get("machine_id") or "GATEWAY")
+    event_type = str(raw.get("event") or "GATEWAY_LWT")
+    event_ts = str(raw.get("ts") or datetime.now(timezone.utc).isoformat())
+    core_payload = {**raw, "factory_id": branch_id, "gateway_id": gateway_id, "event": event_type, "ts": event_ts}
+    core_canonical = json.dumps(core_payload, sort_keys=True)
+    event_key = str(raw.get("event_key") or compute_gateway_event_key(branch_id, gateway_id, event_type, event_ts, core_canonical))
+    enriched = {**core_payload}
+    if mid is not None:
+        enriched["mqtt_mid"] = mid
+    canonical = json.dumps(enriched, sort_keys=True)
+
+    if is_db_configured():
+        try:
+            with db_connection(timeout=2, as_dict=False) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO gateway_events (
+                        branch_id, gateway_id, event_type, event_ts, event_key, source, payload_json
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                    ON CONFLICT (branch_id, event_key) DO NOTHING
+                    """,
+                    (branch_id, gateway_id, event_type, event_ts, event_key, source, canonical),
+                )
+            return {"durable": True, "via": "postgres", "event_key": event_key, "reason": None}
+        except Exception:
+            pass
+
+    sp_res = spool.enqueue_gateway_event(
+        branch_id=branch_id,
+        gateway_id=gateway_id,
+        event_type=event_type,
+        event_ts=event_ts,
+        event_key=event_key,
+        source=source,
+        payload_dict=enriched,
+    )
+    return {
+        "durable": bool(sp_res.get("durable")),
+        "via": "spool" if sp_res.get("durable") else "none",
+        "event_key": event_key,
+        "deduplicated": bool(sp_res.get("deduplicated")),
+        "reason": sp_res.get("reason"),
+    }
+
+
 def flush_spool_once() -> int:
     delivered_total = 0
     flush_error: str | None = None
@@ -490,29 +538,54 @@ def flush_spool_once() -> int:
         spool.delete_ids(delivered)
         delivered_total += len(delivered)
 
-    # Flush spooled payload conflicts into PostgreSQL telemetry_dedup_archive (preserving conflict evidence!)
+    # Flush ALL spooled payload conflicts (BOTH postgres AND victoriametrics targets!) idempotently
+    # into PostgreSQL telemetry_dedup_archive BEFORE deleting from SQLite!
     conflicts = spool.fetch_conflicts(limit=100)
     if conflicts and is_db_configured():
         flushed_cids: list[int] = []
         try:
             with db_connection(timeout=2, as_dict=False) as conn:
-                for cid, target, f_id, m_id, ev_ts, payload in conflicts:
-                    if target == "postgres":
-                        conn.execute(
-                            """
-                            INSERT INTO telemetry_dedup_archive (
-                                original_id, factory_id, machine_id, ts, conflict_type, migration_ref, payload_json
-                            ) VALUES (NULL, %s, %s, %s, 'PAYLOAD_CONFLICT', 'spool_conflict_flush', %s::jsonb)
-                            """,
-                            (f_id, m_id, ev_ts, payload),
-                        )
+                for cid, target, ckey, f_id, m_id, ev_ts, payload in conflicts:
+                    mig_ref = f"spool_conflict_flush_{target}"
+                    conn.execute(
+                        """
+                        INSERT INTO telemetry_dedup_archive (
+                            original_id, factory_id, machine_id, ts, conflict_type, conflict_key, migration_ref, payload_json
+                        ) VALUES (NULL, %s, %s, %s, 'PAYLOAD_CONFLICT', %s, %s, %s::jsonb)
+                        ON CONFLICT (factory_id, conflict_key) WHERE conflict_key IS NOT NULL DO NOTHING
+                        """,
+                        (f_id, m_id, ev_ts, ckey, mig_ref, payload),
+                    )
                     flushed_cids.append(cid)
+            # Only delete from SQLite AFTER PostgreSQL transaction commits!
             spool.delete_conflict_ids(flushed_cids)
             delivered_total += len(flushed_cids)
         except Exception as exc:
             flush_error = flush_error or f"conflict_flush_failed:{type(exc).__name__}"
 
-    if batch or conflicts:
+    # Flush spooled Gateway LWT events idempotently into PostgreSQL gateway_events BEFORE deleting from SQLite!
+    gw_events = spool.fetch_gateway_events(limit=100)
+    if gw_events and is_db_configured():
+        flushed_gw_ids: list[int] = []
+        try:
+            with db_connection(timeout=2, as_dict=False) as conn:
+                for gw_id, b_id, gate_id, ev_type, ev_ts, ev_key, src, payload in gw_events:
+                    conn.execute(
+                        """
+                        INSERT INTO gateway_events (
+                            branch_id, gateway_id, event_type, event_ts, event_key, source, payload_json
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                        ON CONFLICT (branch_id, event_key) DO NOTHING
+                        """,
+                        (b_id, gate_id, ev_type, ev_ts, ev_key, src, payload),
+                    )
+                    flushed_gw_ids.append(gw_id)
+            spool.delete_gateway_event_ids(flushed_gw_ids)
+            delivered_total += len(flushed_gw_ids)
+        except Exception as exc:
+            flush_error = flush_error or f"gateway_flush_failed:{type(exc).__name__}"
+
+    if batch or conflicts or gw_events:
         spool.record_flush_result(delivered_total, error=flush_error)
         if delivered_total:
             log_event("INFO", "spool.flushed", delivered=delivered_total, remaining=spool.count()["total"])
@@ -633,9 +706,21 @@ def mqtt_on_message(client, _userdata, message) -> bool:
         return True
 
     if raw.get("event") == "GATEWAY_LWT" or raw.get("machine_id") in {"GATEWAY", "ALL", "*"}:
-        log_event("WARNING", "gateway.lwt_received", branch_id=msg_branch, topic=getattr(message, "topic", ""))
+        # STRICT DURABLE-BEFORE-PUBACK for Gateway LWT events!
+        gw_res = persist_gateway_event(raw, source="mqtt", mid=getattr(message, "mid", None))
+        if not gw_res.get("durable"):
+            log_event(
+                "ERROR",
+                "mqtt.lwt_puback_withheld_not_durable",
+                branch_id=msg_branch,
+                topic=getattr(message, "topic", ""),
+                reason=gw_res.get("reason"),
+            )
+            runtime_health.record_state("mqtt", "DEGRADED", error=f"LWT PUBACK withheld: {gw_res.get('reason')}")
+            return False
+        log_event("WARNING", "gateway.lwt_persisted", branch_id=msg_branch, via=gw_res["via"], event_key=gw_res["event_key"])
         affected = handle_gateway_lwt(raw)
-        if event_loop is not None:
+        if event_loop is not None and event_loop.is_running():
             for m_id in affected:
                 asyncio.run_coroutine_threadsafe(
                     hub.broadcast({"type": "telemetry", "data": latest[m_id].model_dump(mode="json")}),
