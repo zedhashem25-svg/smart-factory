@@ -774,6 +774,29 @@ def mqtt_on_message(client, _userdata, message) -> bool:
     return True
 
 
+def create_backend_mqtt_client(*, client_id: str | None = None) -> Any:
+    """Create the production Paho MQTT v2 client configured with manual PUBACK and TLS."""
+    if mqtt is None:
+        return None
+    cid = client_id or f"sf-backend-{LOCAL_BRANCH_ID}"
+    client = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+        client_id=cid,
+        clean_session=False,
+    )
+    client.manual_ack_set(True)
+    client.on_connect = mqtt_on_connect
+    client.on_disconnect = mqtt_on_disconnect
+    client.on_message = mqtt_on_message
+    client.reconnect_delay_set(min_delay=1, max_delay=30)
+    if MQTT_USERNAME:
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+    if MQTT_TLS:
+        client.tls_set(ca_certs=MQTT_CA_FILE)
+        client.tls_insecure_set(False)
+    return client
+
+
 def start_mqtt() -> None:
     global mqtt_client, mqtt_state
     if mqtt is None:
@@ -781,21 +804,7 @@ def start_mqtt() -> None:
         runtime_health.record_state("mqtt", "UNAVAILABLE", error="paho-mqtt not installed")
         return
     try:
-        mqtt_client = mqtt.Client(
-            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-            client_id=f"sf-backend-{LOCAL_BRANCH_ID}",
-            clean_session=False,
-        )
-        mqtt_client.manual_ack_set(True)
-        mqtt_client.on_connect = mqtt_on_connect
-        mqtt_client.on_disconnect = mqtt_on_disconnect
-        mqtt_client.on_message = mqtt_on_message
-        mqtt_client.reconnect_delay_set(min_delay=1, max_delay=30)
-        if MQTT_USERNAME:
-            mqtt_client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
-        if MQTT_TLS:
-            mqtt_client.tls_set(ca_certs=MQTT_CA_FILE)
-            mqtt_client.tls_insecure_set(False)
+        mqtt_client = create_backend_mqtt_client()
         mqtt_client.connect_async(MQTT_BROKER, MQTT_PORT, keepalive=30)
         mqtt_client.loop_start()
         mqtt_state = "connecting"
